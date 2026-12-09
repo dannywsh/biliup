@@ -20,11 +20,35 @@ use crate::{retry, retry_with_config};
 #[path = "upos_observation_tests.rs"]
 mod observation_tests;
 
+struct RequestTimer<'a>(&'a dyn UploadObserver);
+impl<'a> RequestTimer<'a> {
+    fn start(observer: &'a dyn UploadObserver) -> Self {
+        observer.chunk_request_started();
+        Self(observer)
+    }
+}
+impl Drop for RequestTimer<'_> {
+    fn drop(&mut self) {
+        self.0.chunk_request_finished();
+    }
+}
+
 pub struct Upos {
     client: StatelessClient,
     bucket: Bucket,
     url: String,
     upload_id: String,
+}
+
+/// 单个分片 PUT 的超时：10 MiB 及以下为 240 秒，更大的分片按比例延长，
+/// 所需的最低上传速度与 10 MiB 分片相同。
+fn chunk_timeout(chunk_size: usize) -> Duration {
+    const BASE_SECS: u64 = 240;
+    const BASE_CHUNK: u64 = 10 * 1024 * 1024;
+    let secs = (chunk_size as u64)
+        .saturating_mul(BASE_SECS)
+        .div_ceil(BASE_CHUNK);
+    Duration::from_secs(secs.max(BASE_SECS))
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -116,6 +140,7 @@ impl Upos {
         let chunk_size = self.bucket.chunk_size;
         // 获取分块数量
         let chunks_num = total_size.div_ceil(chunk_size as u64) as usize;
+        let timeout = chunk_timeout(chunk_size);
         // let file = tokio::io::BufReader::with_capacity(chunk_size, file);
         let client = &self.client.client;
         let url = &self.url;
@@ -149,6 +174,7 @@ impl Upos {
                     }
                     attempts += 1;
                     async {
+                        let _timer = observer.map(RequestTimer::start);
                         let response = client
                             .put(url)
                             .header(
@@ -156,7 +182,7 @@ impl Upos {
                                 header::HeaderValue::from_str(&self.bucket.auth)?,
                             )
                             .query(&params)
-                            .timeout(Duration::from_secs(240))
+                            .timeout(timeout)
                             .header(CONTENT_LENGTH, len)
                             .body(chunk.clone())
                             .send()
@@ -272,7 +298,7 @@ fn sorted_parts(parts: &[UposPart]) -> Result<Vec<UposPart>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bucket, Upos, UposPart, sorted_parts, uploaded_video};
+    use super::{Bucket, Upos, UposPart, chunk_timeout, sorted_parts, uploaded_video};
     use crate::client::StatelessClient;
     use crate::error::Kind;
     use bytes::Bytes;
@@ -311,6 +337,14 @@ mod tests {
             upload_id: "upload-id".into(),
         };
         (upos, puts)
+    }
+
+    #[test]
+    fn chunk_timeout_scales_above_ten_mib() {
+        assert_eq!(chunk_timeout(4 * 1024 * 1024), Duration::from_secs(240));
+        assert_eq!(chunk_timeout(10 * 1024 * 1024), Duration::from_secs(240));
+        assert_eq!(chunk_timeout(100 * 1024 * 1024), Duration::from_secs(2400));
+        assert_eq!(chunk_timeout(100_000_000), Duration::from_secs(2289));
     }
 
     /// 并发上限为 0（CLI `--limit 0`、stream-gears `limit=0`、服务端 `threads: 0`）时
@@ -357,6 +391,52 @@ mod tests {
         assert_eq!(
             ranges,
             [("1", "0", "4", "2", "6"), ("2", "4", "6", "2", "6")]
+        );
+    }
+
+    #[tokio::test]
+    async fn diskless_short_stream_completes_only_acknowledged_parts() {
+        // A live stream announced 4 chunks but stopped after 2. Never send a
+        // fabricated partNumber to the complete endpoint.
+        use axum::{
+            Json, Router,
+            routing::{post, put},
+        };
+        use serde_json::{Value, json};
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route("/live", put(|| async {})).route(
+            "/live",
+            post(move |Json(body): Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(body).await.unwrap();
+                    Json(json!({"OK": 1}))
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (mut upos, _) = fake_upos().await;
+        upos.url = format!("http://{addr}/live");
+        let chunks = [b"abcd", b"e\0\0\0"].map(|b| Ok::<_, Kind>((Bytes::from_static(b), 4)));
+        let parts = upos
+            .upload_stream_with_observer(futures::stream::iter(chunks), 16, 3, None)
+            .await
+            .unwrap()
+            .map_ok(|(part, _)| part)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let video = upos
+            .get_ret_video_info(&parts, std::path::Path::new("live.mkv"))
+            .await
+            .unwrap();
+        assert_eq!(video.filename, "file");
+        let manifest = rx.recv().await.unwrap();
+        assert_eq!(
+            manifest["parts"],
+            json!([{"partNumber":1,"eTag":"etag"},{"partNumber":2,"eTag":"etag"}])
         );
     }
 

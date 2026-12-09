@@ -550,6 +550,7 @@ pub struct SessionListRow {
     pub ended_at: Option<i64>,
     pub retain_until: Option<i64>,
     pub segment_count: i64,
+    pub poster_ms: Option<i64>,
     pub bytes: i64,
     /// 可读分段在时间轴上的最远位置（正在写的分段按开段位置算）。
     pub end_ms: i64,
@@ -562,6 +563,8 @@ fn session_list_select() -> String {
              (SELECT tail.ended_at FROM session_group_members t JOIN stream_sessions tail ON tail.id=t.source_session_id
               WHERE t.group_session_id=s.id ORDER BY t.ordinal DESC LIMIT 1) ELSE s.ended_at END AS ended_at,s.retain_until,
             COUNT(g.id) AS segment_count,
+            MIN(CASE WHEN g.end_ms > g.start_ms THEN COALESCE(m.offset_ms,0) + g.start_ms +
+                CASE WHEN g.end_ms-g.start_ms > 1000 THEN 1000 ELSE 0 END END) AS poster_ms,
             COALESCE(SUM(g.bytes), 0) AS bytes,
             COALESCE(MAX(COALESCE(g.end_ms,g.start_ms)+COALESCE(m.offset_ms,0)),0) AS end_ms
          FROM stream_sessions s
@@ -636,6 +639,39 @@ pub async fn search_sessions(
         .fetch_all(pool)
         .await?;
     Ok((rows, total))
+}
+
+/// Read confirmed segment destinations from existing upload history, never guess a historical P.
+/// Both exact receipts and legacy filename/size matches are resolved for the whole page at once.
+pub async fn playback_receipts(
+    pool: &ConnectionPool,
+    sources: &[i64],
+) -> sqlx::Result<std::collections::HashMap<i64, (String, Option<i64>)>> {
+    let rows = sqlx::query_as::<_, (i64, String, Option<i64>)>(
+        "WITH tasks AS MATERIALIZED (
+            SELECT t.id,t.source,t.state,t.snapshot,t.updated_at,t.snapshot->>'$.session_id' sid
+            FROM upload_observation_tasks t WHERE t.snapshot->>'$.session_id' IN (SELECT value FROM json_each(?))
+              AND (json_type(t.snapshot,'$.publications')='object' OR (t.source='automatic' AND t.state='succeeded' AND t.snapshot->>'$.bvid' IS NOT NULL))
+         ), exact AS (
+            SELECT s.id, p.value->>0 archive, p.value->>1 part,
+                   row_number() OVER (PARTITION BY s.id ORDER BY t.updated_at DESC,t.id DESC) n
+            FROM tasks t, json_each(t.snapshot,'$.publications') p JOIN segments s ON s.id=CAST(p.key AS INTEGER) AND s.session_id=t.sid
+         ), legacy AS (
+            SELECT min(s.id) id,t.snapshot->>'$.bvid' archive
+            FROM tasks t, json_each(t.snapshot,'$.files') f JOIN segments s ON s.session_id=t.sid
+              AND s.bytes=f.value->>'$.total_bytes'
+              AND substr('/'||replace(s.path,char(92),'/'),-length(f.value->>'$.name')-1)='/'||(f.value->>'$.name')
+            WHERE t.source='automatic' AND t.state='succeeded' AND f.value->>'$.state'='succeeded'
+              AND json_type(t.snapshot,'$.publications') IS NULL AND t.snapshot->>'$.bvid' IS NOT NULL
+            GROUP BY t.id,f.value->>'$.name',f.value->>'$.total_bytes' HAVING count(*)=1
+         ) SELECT id,archive,part FROM exact WHERE n=1
+           UNION ALL SELECT id,min(archive),NULL FROM legacy WHERE id NOT IN (SELECT id FROM exact)
+           GROUP BY id HAVING count(DISTINCT archive)=1",
+    ).bind(sqlx::types::Json(sources)).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, archive, part)| (id, (archive, part)))
+        .collect())
 }
 
 pub async fn session_summary(
@@ -754,8 +790,7 @@ pub async fn replayable_segment_files(pool: &ConnectionPool) -> sqlx::Result<Vec
     .await
 }
 
-/// 按文件名索引 `dir` 下的分段文件：相对路径只认不带目录的（`a.flv`、`./a.flv`），绝对路径只认上级就是
-/// `dir` 的。同名的取最后登记的那一段。
+/// 按文件名索引录像目录的直接子项；历史相对路径以进程工作目录为基准。
 pub fn segment_files_in_dir(
     files: Vec<SegmentFile>,
     dir: Option<&Path>,
@@ -767,11 +802,13 @@ pub fn segment_files_in_dir(
             continue;
         };
         let parent = path.parent().unwrap_or(Path::new(""));
-        let here = if path.is_absolute() {
-            dir.is_some_and(|dir| parent == dir)
+        let base = if parent.as_os_str().is_empty() {
+            Path::new(".")
         } else {
-            parent.as_os_str().is_empty() || parent == Path::new(".")
+            parent
         };
+        let here =
+            dir.is_some_and(|dir| std::path::absolute(base).is_ok_and(|parent| parent == dir));
         if here {
             by_name.insert(name.to_string(), file);
         }

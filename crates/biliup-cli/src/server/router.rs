@@ -131,6 +131,7 @@ pub fn router(service_register: ServiceRegister) -> Router<()> {
         .route("/v1/ws/live-rates", get(ws_live_rates))
         .route("/v1/live-rates", get(get_live_rates))
         // 切片工作台：场次、可落刀位置、DVR 回看（只按场次 id 寻址，不接受路径）
+        .route("/v1/sessions/{id}/share", post(crate::server::api::replay_share::create))
         .route("/v1/sessions", get(list_sessions))
         .route(
             "/v1/editor/projects",
@@ -384,12 +385,16 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
 }
 
 async fn using_serve_file_from_a_route(
+    axum::extract::State(config): axum::extract::State<
+        std::sync::Arc<std::sync::RwLock<crate::server::config::Config>>,
+    >,
     axum::extract::Path(path): axum::extract::Path<String>,
     request: Request<Body>,
 ) -> Response {
-    let root = match std::env::current_dir() {
-        Ok(root) => root,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let root = if ALLOWED_LOG_FILES.contains(&path.as_str()) {
+        std::path::PathBuf::from(".")
+    } else {
+        config.read().unwrap().recording_root().to_owned()
     };
     let path = match resolve_static_path(&root, &path) {
         Ok(path) => path,

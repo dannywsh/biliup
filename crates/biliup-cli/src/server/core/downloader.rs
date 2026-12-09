@@ -38,6 +38,8 @@ use tracing::warn;
 pub struct DownloadConfig {
     /// 流 URL
     pub(crate) url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mesio_media_proxy: Option<crate::server::config::MediaProxy>,
     /// 分段时长 (格式: "HH:MM:SS")
     pub segment_time: Option<String>,
 
@@ -82,7 +84,13 @@ impl DownloadConfig {
     /// # 返回
     /// 返回完整的输出文件路径
     fn generate_output_filename(&self, suffix: &str) -> PathBuf {
-        self.output_dir.join(self.recorder.generate_path(suffix))
+        self.output_dir
+            .join(crate::server::common::util::path_with_suffix(
+                &self
+                    .recorder
+                    .generate_filename_in(&self.output_dir, &[suffix]),
+                suffix,
+            ))
     }
 
     /// 本次录制块允许的最长时长（`"HH:MM:SS"`）。

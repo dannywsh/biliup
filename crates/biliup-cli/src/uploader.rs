@@ -3,7 +3,7 @@ use crate::server::errors::{AppError, AppResult};
 use crate::upload_lock::UploadLock;
 use biliup::client::StatelessClient;
 use biliup::error::Kind;
-use biliup::uploader::bilibili::{BiliBili, Studio, Vid, Video};
+use biliup::uploader::bilibili::{Archive, ArchiveEdit, BiliBili, Studio, Vid, Video};
 use biliup::uploader::credential::{Credential, LoginInfo, save_login_info};
 use biliup::uploader::goods::{
     DEFAULT_CARD_PLACE_TYPE, GoodsAttachOptions, MAX_COMMENT_GOODS, build_cmc_task_payload,
@@ -175,6 +175,7 @@ pub async fn upload_by_command(
     video_path: Vec<PathBuf>,
     line: Option<UploadLine>,
     limit: usize,
+    chunk_size: Option<usize>,
     submit: SubmitOption,
     proxy: Option<&str>,
 ) -> AppResult<()> {
@@ -193,7 +194,7 @@ pub async fn upload_by_command(
             .unwrap();
     }
     cover_up(&mut studio, &bili).await?;
-    studio.videos = upload(&video_path, &bili, line, limit).await?;
+    studio.videos = upload(&video_path, &bili, line, limit, chunk_size).await?;
 
     match submit {
         SubmitOption::BCutAndroid => bili
@@ -216,6 +217,7 @@ pub async fn upload_by_command(
 pub async fn upload_by_config(
     config: PathBuf,
     user_cookie: PathBuf,
+    chunk_size_override: Option<usize>,
     submit_override: Option<SubmitOption>,
     proxy: Option<&str>,
 ) -> AppResult<()> {
@@ -244,6 +246,7 @@ pub async fn upload_by_config(
                 .as_ref()
                 .and_then(|l| UploadLine::from_str(l, true).ok()),
             config.limit,
+            chunk_size_override.or(config.chunk_size),
         )
         .await?;
         // 命令行参数优先，如果没有提供则使用配置文件中的设置
@@ -272,6 +275,7 @@ pub async fn append(
     video_path: Vec<PathBuf>,
     line: Option<UploadLine>,
     limit: usize,
+    chunk_size: Option<usize>,
     submit: SubmitOption,
     proxy: Option<&str>,
 ) -> AppResult<()> {
@@ -282,7 +286,7 @@ pub async fn append(
         .into());
     }
     let bilibili = login_by_cookies(user_cookie, proxy).await?;
-    let mut uploaded_videos = upload(&video_path, &bilibili, line, limit).await?;
+    let mut uploaded_videos = upload(&video_path, &bilibili, line, limit, chunk_size).await?;
     let mut studio = bilibili
         .studio_data(&vid, proxy)
         .await
@@ -312,6 +316,49 @@ pub async fn show(user_cookie: PathBuf, vid: Vid, proxy: Option<&str>) -> AppRes
         "{}",
         serde_json::to_string_pretty(&video_info).change_context_lazy(|| AppError::Unknown)?
     );
+    Ok(())
+}
+
+fn end_of_schedule(vid: &Vid, scheduled: &[Archive]) -> AppResult<u32> {
+    const DAY_SECONDS: u32 = 24 * 60 * 60;
+    let last = scheduled
+        .iter()
+        .filter(|archive| !vid.matches(archive))
+        .map(|archive| archive.dtime)
+        .max()
+        .ok_or_else(|| AppError::Custom("没有其他定时稿件，请使用 --dtime 指定发布时间".into()))?;
+    u32::try_from(last)
+        .ok()
+        .and_then(|t| t.checked_add(DAY_SECONDS))
+        .ok_or_else(|| AppError::Custom("队尾发布时间超出支持范围".into()).into())
+}
+
+/// 编辑已有稿件，不使用新投稿的默认参数。
+pub async fn edit(
+    user_cookie: PathBuf,
+    vid: Vid,
+    mut changes: ArchiveEdit,
+    to_end: bool,
+    proxy: Option<&str>,
+) -> AppResult<()> {
+    let bilibili = login_by_cookies(user_cookie, proxy).await?;
+    if to_end {
+        let others = bilibili
+            .scheduled_archives()
+            .await
+            .change_context_lazy(|| AppError::Unknown)?;
+        changes.dtime = Some(end_of_schedule(&vid, &others)?);
+    }
+    if let Some(cover) = &mut changes.cover
+        && !cover.starts_with("https://")
+        && !cover.starts_with("http://")
+    {
+        *cover = upload_cover_file(cover, &bilibili).await?;
+    }
+    bilibili
+        .edit_archive(&vid, changes, proxy)
+        .await
+        .change_context_lazy(|| AppError::Unknown)?;
     Ok(())
 }
 
@@ -984,13 +1031,12 @@ pub(crate) async fn login_by_cookies(
     })
 }
 
-async fn upload_local_cover(bili: &BiliBili, path: &str) -> AppResult<String> {
-    let expanded = shellexpand::tilde(path);
-    let cover_path = PathBuf::from(expanded.as_ref());
-    let url =
-        bili.cover_up(&std::fs::read(&cover_path).change_context_lazy(|| {
-            AppError::Custom(format!("cover: {}", cover_path.display()))
-        })?)
+async fn upload_cover_file(path: &str, bili: &BiliBili) -> AppResult<String> {
+    let path = crate::cli::expand_path(PathBuf::from(path));
+    let bytes = std::fs::read(&path)
+        .change_context_lazy(|| AppError::Custom(format!("cover: {}", path.display())))?;
+    let url = bili
+        .cover_up(&bytes)
         .await
         .change_context_lazy(|| AppError::Unknown)?;
     info!("{url}");
@@ -999,10 +1045,10 @@ async fn upload_local_cover(bili: &BiliBili, path: &str) -> AppResult<String> {
 
 pub async fn cover_up(studio: &mut Studio, bili: &BiliBili) -> AppResult<()> {
     if !studio.cover.is_empty() {
-        studio.cover = upload_local_cover(bili, &studio.cover).await?;
+        studio.cover = upload_cover_file(&studio.cover, bili).await?;
     }
     if !studio.cover43.is_empty() {
-        studio.cover43 = upload_local_cover(bili, &studio.cover43).await?;
+        studio.cover43 = upload_cover_file(&studio.cover43, bili).await?;
     }
     Ok(())
 }
@@ -1012,6 +1058,7 @@ pub async fn upload(
     bili: &BiliBili,
     line: Option<UploadLine>,
     limit: usize,
+    chunk_size: Option<usize>,
 ) -> AppResult<Vec<Video>> {
     info!("number of concurrent futures: {limit}");
 
@@ -1115,7 +1162,9 @@ pub async fn upload(
                     let video_file_clone = VideoFile::new(video_path).map_err(|e| {
                         Kind::Custom(format!("file {}: {}", video_path.to_string_lossy(), e))
                     })?;
-                    line.pre_upload(bili, video_file_clone).await
+                    line.pre_upload(bili, video_file_clone)
+                        .await
+                        .map(|parcel| parcel.with_chunk_size(chunk_size))
                 },
                 5,
                 Some(move |e: &Kind| {
@@ -1406,6 +1455,33 @@ impl Stream for Progressbar {
     }
 }
 
+/// 预览或提交测评团申请。输入：Cookie 文件、商品 ID、BV 号、执行标志、代理。
+/// 返回：打印请求或完整响应；参数或业务失败时返回错误。
+pub async fn goods_apply_review(
+    user_cookie: PathBuf,
+    item_id: String,
+    bv_id: String,
+    execute: bool,
+    proxy: Option<&str>,
+) -> AppResult<()> {
+    use biliup::uploader::goods::{
+        build_review_application_payload, validate_review_application_response,
+    };
+    let payload = build_review_application_payload(&item_id, &bv_id)
+        .change_context_lazy(|| AppError::Unknown)?;
+    if !execute {
+        println!("dry-run: goods apply-review，使用 --execute 提交申请");
+        return print_json(&payload);
+    }
+    let bilibili = login_by_cookies(user_cookie, proxy).await?;
+    let response = bilibili
+        .apply_goods_review(&item_id, &bv_id)
+        .await
+        .change_context_lazy(|| AppError::Unknown)?;
+    print_json(&response)?;
+    validate_review_application_response(&response).change_context_lazy(|| AppError::Unknown)
+}
+
 #[cfg(test)]
 mod season_tests {
     use super::{build_season_create_payload, build_season_edit_payload};
@@ -1480,31 +1556,28 @@ mod season_tests {
     }
 }
 
-/// 预览或提交测评团申请。输入：Cookie 文件、商品 ID、BV 号、执行标志、代理。
-/// 返回：打印请求或完整响应；参数或业务失败时返回错误。
-pub async fn goods_apply_review(
-    user_cookie: PathBuf,
-    item_id: String,
-    bv_id: String,
-    execute: bool,
-    proxy: Option<&str>,
-) -> AppResult<()> {
-    use biliup::uploader::goods::{
-        build_review_application_payload, validate_review_application_response,
-    };
-    let payload = build_review_application_payload(&item_id, &bv_id)
-        .change_context_lazy(|| AppError::Unknown)?;
-    if !execute {
-        println!("dry-run: goods apply-review，使用 --execute 提交申请");
-        return print_json(&payload);
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    #[test]
+    fn queue_tail_excludes_target_and_rejects_empty_or_overflowing_schedules() {
+        let make = |aid, dtime| Archive {
+            aid,
+            bvid: format!("BV{aid}"),
+            dtime,
+            ..Default::default()
+        };
+        let target = Vid::Bvid("BV1".into());
+        let scheduled = [
+            make(1, 1_900_200_000),
+            make(2, 1_900_100_000),
+            make(3, 1_900_000_000),
+        ];
+        assert_eq!(end_of_schedule(&target, &scheduled).unwrap(), 1_900_186_400);
+        assert!(end_of_schedule(&target, &scheduled[..1]).is_err());
+        assert!(end_of_schedule(&target, &[make(2, u32::MAX.into())]).is_err());
     }
-    let bilibili = login_by_cookies(user_cookie, proxy).await?;
-    let response = bilibili
-        .apply_goods_review(&item_id, &bv_id)
-        .await
-        .change_context_lazy(|| AppError::Unknown)?;
-    print_json(&response)?;
-    validate_review_application_response(&response).change_context_lazy(|| AppError::Unknown)
 }
 
 #[cfg(test)]

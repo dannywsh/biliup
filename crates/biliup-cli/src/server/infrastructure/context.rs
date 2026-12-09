@@ -13,7 +13,6 @@ use crate::server::services::douyu_keeper::{DouyuCookieKeeper, apply_douyu_overr
 use biliup::client::StatelessClient;
 use biliup::downloader::live::LiveStream;
 use core::fmt;
-use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -114,7 +113,11 @@ impl Context {
         &self.streamer_info
     }
 
-    pub fn download_config(&self, stream: &LiveStream) -> DownloadConfig {
+    pub fn download_config(
+        &self,
+        stream: &LiveStream,
+        output_dir: &std::path::Path,
+    ) -> DownloadConfig {
         let config = self.config();
         // 确定文件格式后缀
         let suffix = self
@@ -129,13 +132,13 @@ impl Context {
         DownloadConfig {
             // 流URL
             url: stream.raw_stream_url.to_string(),
+            mesio_media_proxy: config.mesio_media_proxy,
             segment_time: config.segment_time,
             time_range: self.live_streamer().time_range.clone(),
             file_size: config.file_size,
             headers: stream.stream_headers.clone(),
             recorder: self.recorder(stream_info),
-            // output_dir: PathBuf::from("./downloads")
-            output_dir: PathBuf::from("."),
+            output_dir: output_dir.to_owned(),
             suffix: suffix.trim().trim_start_matches('.').to_ascii_lowercase(),
             bytes_written: Default::default(),
             preview: Default::default(),
@@ -147,8 +150,6 @@ impl Context {
 /// 工作器结构体，管理单个主播的录制和上传任务
 #[derive(Debug)]
 pub struct Worker {
-    /// 串行处理同一房间的暂停/恢复，保持持久化状态与运行状态一致。
-    pub(crate) recording_control: tokio::sync::Mutex<()>,
     /// 下载器状态
     pub downloader_status: RwLock<WorkerStatus>,
     /// 上传器状态
@@ -187,7 +188,6 @@ impl Worker {
         client: StatelessClient,
     ) -> Self {
         Self {
-            recording_control: tokio::sync::Mutex::new(()),
             downloader_status: RwLock::new(Default::default()),
             uploader_status: Default::default(),
             live_streamer,

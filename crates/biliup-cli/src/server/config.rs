@@ -18,6 +18,38 @@ pub enum PreviewTransport {
     Direct,
 }
 
+/// Mesio logs the proxy endpoint. Keep credentials and URL parameters out of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct MediaProxy(String);
+
+impl MediaProxy {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for MediaProxy {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        const ERROR: &str =
+            "expected an HTTP(S) proxy origin without credentials, path, query or fragment";
+        let url = url::Url::parse(&value).map_err(|_| ERROR)?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(ERROR);
+        }
+        Ok(Self(url.origin().ascii_serialization()))
+    }
+}
+
 /// 全局配置结构体
 #[derive(bon::Builder, Debug, PartialEq, Clone, Serialize, Deserialize, Patch)]
 #[patch(attribute(derive(Debug, Clone, Default, Deserialize, Serialize)))]
@@ -26,6 +58,20 @@ pub struct Config {
     /// 下载器类型：streamlink | ffmpeg | stream-gears | sync-downloader | mesio | 自定义
     #[serde(default)]
     pub downloader: Option<DownloaderType>,
+
+    /// Mesio 媒体请求的 HTTP(S) 代理。主播覆写缺省时继承，显式 null 恢复系统代理行为。
+    #[patch(attribute(serde(
+        default,
+        deserialize_with = "deserialize_option_patch",
+        skip_serializing_if = "Option::is_none"
+    )))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesio_media_proxy: Option<MediaProxy>,
+
+    /// 普通录像目录。与数据库和配置目录无关；节点级设置。
+    #[patch(skip)]
+    #[serde(default)]
+    pub recording_dir: Option<String>,
 
     /// 边录边传额外保存本地目录（仅 sync-downloader）
     #[serde(default)]
@@ -112,7 +158,7 @@ pub struct Config {
     #[serde(default)]
     pub max_upload_limit: Option<u32>,
 
-    /// 延迟时间（秒）
+    /// 普通直播断流后的重连窗口（秒）；窗口内安排的退避不截短，0 表示不等待。
     #[builder(default = default_delay())]
     #[serde(default = "default_delay")]
     pub delay: u64,
@@ -143,7 +189,7 @@ pub struct Config {
     #[serde(default = "default_live_merge_minutes")]
     pub live_merge_minutes: u64,
 
-    /// 投稿后保留录像的小时数：后处理 `rm`、边录边传投稿后删除临时文件时，录像先留这么久，
+    /// 投稿后保留录像的小时数：执行后处理 `rm` 时，录像先留这么久，
     /// 到期后由每分钟一次的清理任务删除。0（默认）= 立即删除，与以前一样。
     /// 被切片工作台引用、或所在场次设了「保留这场」的分段，不论这里怎么设都会等引用释放后再删。
     #[builder(default)]
@@ -661,6 +707,15 @@ impl Default for Config {
 pub const DEFAULT_PREVIEW_MAX_MINUTES: u64 = 30;
 
 impl Config {
+    pub fn recording_root(&self) -> &std::path::Path {
+        std::path::Path::new(
+            self.recording_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("."),
+        )
+    }
+
     /// Validate new masking settings before persisting. The processor also checks
     /// imported/legacy settings so invalid config never bypasses masking.
     pub fn validate_mosaic(&self) -> Result<(), String> {
@@ -761,6 +816,56 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesio_media_proxy_room_override_survives_storage() {
+        use serde_json::json;
+        let global: Config = serde_json::from_value(json!({
+            "mesio_media_proxy": "http://proxy.example:3128"
+        }))
+        .unwrap();
+        assert!(
+            serde_json::to_value(Config::default())
+                .unwrap()
+                .get("mesio_media_proxy")
+                .is_none()
+        );
+        for (input, expected) in [
+            (json!({}), Some("http://proxy.example:3128")),
+            (
+                json!({"mesio_media_proxy":"https://other.example/"}),
+                Some("https://other.example"),
+            ),
+            (json!({"mesio_media_proxy":null}), None),
+        ] {
+            let patch: ConfigPatch = serde_json::from_value(input).unwrap();
+            let stored = serde_json::to_value(patch).unwrap();
+            let mut effective = global.clone();
+            effective.apply(serde_json::from_value::<ConfigPatch>(stored).unwrap());
+            assert_eq!(
+                effective.mesio_media_proxy.as_ref().map(MediaProxy::as_str),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn mesio_media_proxy_rejects_secrets_and_non_proxy_urls() {
+        for endpoint in [
+            "",
+            "file:///tmp/x",
+            "http://user@proxy.test",
+            "http://proxy.test/path",
+            "http://proxy.test/?key=x",
+            "https://proxy.test/#x",
+        ] {
+            let error = MediaProxy::try_from(endpoint.to_owned()).unwrap_err();
+            assert_eq!(
+                error,
+                "expected an HTTP(S) proxy origin without credentials, path, query or fragment"
+            );
+        }
+    }
 
     #[test]
     fn deserialize_missing_file_size_uses_default() {

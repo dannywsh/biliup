@@ -1,6 +1,6 @@
 use crate::UploadLine;
 use crate::server::common::upload_observation::{
-    FileObservation, NewTask, TaskGuard, TaskObservation,
+    FileObservation, NewTask, TaskGuard, TaskObservation, UploadLineMode,
 };
 use crate::server::common::util::Recorder;
 use crate::server::config::{Config, TemplateCredit};
@@ -48,6 +48,7 @@ pub(crate) struct UploadContext {
 #[derive(Default)]
 pub(crate) struct UploadedVideos {
     pub(crate) videos: Vec<Video>,
+    pub(crate) part_paths: Vec<PathBuf>,
     pub(crate) paths: Vec<PathBuf>,
 }
 
@@ -69,6 +70,45 @@ where
     let paths =
         super::webhook::on_failure(ctx, upload_and_submit(rx, ctx, upload_config).await).await?;
     execute_postprocessor(paths, ctx).await
+}
+
+/// Record only an acknowledged archive and exact registered paths, before postprocessing removes them.
+/// Failing to save viewing metadata must never retry a successful submission.
+pub(crate) async fn remember_parts<'a>(
+    ctx: &Context,
+    archive: &str,
+    parts: impl Iterator<Item = (&'a PathBuf, Option<i64>)>,
+) {
+    // Some successful APIs omit the archive number; do not invent a playable link.
+    if !(archive
+        .strip_prefix("BV")
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_alphanumeric()))
+        || archive
+            .strip_prefix("av")
+            .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0)))
+    {
+        return;
+    }
+    let Some(task) = TaskObservation::current() else {
+        return;
+    };
+    let mut receipts = Vec::new();
+    for (path, part) in parts {
+        let path = crate::server::workbench::segment_path(path);
+        match sqlx::query_scalar::<_, i64>("SELECT id FROM segments WHERE session_id=? AND path=?")
+            .bind(ctx.id())
+            .bind(path.to_string_lossy().as_ref())
+            .fetch_optional(ctx.pool())
+            .await
+        {
+            Ok(Some(id)) => receipts.push((id, part)),
+            Ok(None) => (),
+            Err(e) => tracing::warn!(%e, "无法匹配已投稿的录像分段"),
+        }
+    }
+    if !receipts.is_empty() {
+        task.published_parts(ctx.id(), archive, receipts).await;
+    }
 }
 
 async fn upload_and_submit<F>(
@@ -133,7 +173,31 @@ where
         if let Some(task) = TaskObservation::current() {
             task.title(&studio.title);
         }
-        submit_to_bilibili(&upload_context.bilibili, &studio, submit_api.as_deref()).await?;
+        let receipt =
+            submit_to_bilibili(&upload_context.bilibili, &studio, submit_api.as_deref()).await?;
+        if let Some(data) = receipt.data {
+            let archive = data
+                .get("bvid")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    data.get("aid")
+                        .and_then(|v| v.as_i64())
+                        .map(|id| format!("av{id}"))
+                });
+            if let Some(a) = archive {
+                remember_parts(
+                    ctx,
+                    &a,
+                    uploaded_videos
+                        .part_paths
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| (p, Some(i as i64 + 1))),
+                )
+                .await;
+            }
+        }
     } else if TaskObservation::current().is_some() {
         return Err(AppError::Custom("没有一个分段上传成功".into()).into());
     }
@@ -185,7 +249,17 @@ pub(crate) async fn initialize_upload_context(
     };
 
     // 获取上传线路
-    let line = get_upload_line(&client.client, &config.lines).await?;
+    let fixed_line = match config.lines.as_str() {
+        "bda2" => Some(UploadLine::Bda2),
+        "tx" => Some(UploadLine::Tx),
+        "txa" => Some(UploadLine::Txa),
+        "bldsa" => Some(UploadLine::Bldsa),
+        "alia" => Some(UploadLine::Alia),
+        "estx" => Some(UploadLine::Estx),
+        "akbd" => Some(UploadLine::Akbd),
+        _ => None,
+    };
+    let line = select_upload_line(&client.client, fixed_line).await;
 
     Ok(UploadContext {
         bilibili,
@@ -195,25 +269,41 @@ pub(crate) async fn initialize_upload_context(
     })
 }
 
-async fn get_upload_line(client: &reqwest::Client, line: &str) -> AppResult<Line> {
-    let line = match line {
-        "bda2" => line::bda2(),
-        "tx" => line::tx(),
-        "txa" => line::txa(),
-        "bldsa" => line::bldsa(),
-        "alia" => line::alia(),
-        "estx" => line::estx(),
-        "akbd" => line::akbd(),
-        _ => match Probe::probe(client).await {
-            Ok(line) => line,
+async fn select_upload_line(client: &reqwest::Client, fixed: Option<UploadLine>) -> Line {
+    let (line, mode) = if let Some(fixed) = fixed {
+        let line = match fixed {
+            UploadLine::Bldsa => line::bldsa(),
+            UploadLine::Cnbldsa => line::cnbldsa(),
+            UploadLine::Andsa => line::andsa(),
+            UploadLine::Atdsa => line::atdsa(),
+            UploadLine::Bda2 => line::bda2(),
+            UploadLine::Cnbd => line::cnbd(),
+            UploadLine::Anbd => line::anbd(),
+            UploadLine::Atbd => line::atbd(),
+            UploadLine::Tx => line::tx(),
+            UploadLine::Cntx => line::cntx(),
+            UploadLine::Antx => line::antx(),
+            UploadLine::Attx => line::attx(),
+            UploadLine::Txa => line::txa(),
+            UploadLine::Alia => line::alia(),
+            UploadLine::Estx => line::estx(),
+            UploadLine::Akbd => line::akbd(),
+        };
+        (line, UploadLineMode::Manual)
+    } else {
+        match Probe::probe(client).await {
+            Ok(line) => (line, UploadLineMode::Auto),
             Err(e) => {
                 let fallback = Line::default();
                 warn!(error = %e, ?fallback, "AUTO 线路测速失败，回退到默认线路");
-                fallback
+                (fallback, UploadLineMode::Fallback)
             }
-        },
+        }
     };
-    Ok(line)
+    if let Some(task) = TaskObservation::current() {
+        task.selected_line(line.upcdn(), mode);
+    }
+    line
 }
 
 pub(crate) fn segment_paths(event: &SegmentInfo) -> Vec<PathBuf> {
@@ -523,6 +613,7 @@ where
     }
     match upload(path.clone()).await {
         Ok(video) => {
+            uploaded.part_paths.push(path);
             uploaded.videos.push(video);
             uploaded.paths.extend(paths);
         }
@@ -676,6 +767,16 @@ impl<F: Fn(usize) -> bool + Send + Sync> UploadObserver for ConfirmedProgress<'_
         }
         (self.progress)(bytes)
     }
+    fn chunk_request_started(&self) {
+        if let Some(file) = self.observation {
+            file.request_activity(true);
+        }
+    }
+    fn chunk_request_finished(&self) {
+        if let Some(file) = self.observation {
+            file.request_activity(false);
+        }
+    }
     fn chunk_retry(&self, _part_number: usize) {
         if let Some(observation) = self.observation {
             observation.retry();
@@ -692,8 +793,20 @@ async fn upload_file_inner(
     if crate::server::common::processing::masking::is_unmasked(file_path) {
         return Err(AppError::Custom("未遮挡录像禁止上传，请先完成画面遮挡".into()).into());
     }
+    let task = TaskObservation::current();
     if repair_audio {
+        if let Some(task) = &task {
+            task.phase("preparing_file");
+        }
         prepare_upload_audio(file_path).await?;
+    }
+    // 音频准备、等下一段、网络退避和提交稿件都不消费传输槽。
+    if let Some(task) = &task {
+        task.phase("waiting_slot");
+    }
+    let _slot = session_transfer_slot().await;
+    if let Some(task) = &task {
+        task.phase("uploading");
     }
     let video_path = file_path;
     let UploadContext {
@@ -1183,32 +1296,7 @@ pub async fn upload(
 
     let client = StatelessClient::default();
     let mut videos = Vec::new();
-    let line = match line {
-        Some(UploadLine::Bldsa) => line::bldsa(),
-        Some(UploadLine::Cnbldsa) => line::cnbldsa(),
-        Some(UploadLine::Andsa) => line::andsa(),
-        Some(UploadLine::Atdsa) => line::atdsa(),
-        Some(UploadLine::Bda2) => line::bda2(),
-        Some(UploadLine::Cnbd) => line::cnbd(),
-        Some(UploadLine::Anbd) => line::anbd(),
-        Some(UploadLine::Atbd) => line::atbd(),
-        Some(UploadLine::Tx) => line::tx(),
-        Some(UploadLine::Cntx) => line::cntx(),
-        Some(UploadLine::Antx) => line::antx(),
-        Some(UploadLine::Attx) => line::attx(),
-        Some(UploadLine::Txa) => line::txa(),
-        Some(UploadLine::Alia) => line::alia(),
-        Some(UploadLine::Estx) => line::estx(),
-        Some(UploadLine::Akbd) => line::akbd(),
-        _ => match Probe::probe(&client.client).await {
-            Ok(line) => line,
-            Err(e) => {
-                let fallback = Line::default();
-                warn!(error = %e, ?fallback, "AUTO 线路测速失败，回退到默认线路");
-                fallback
-            }
-        },
-    };
+    let line = select_upload_line(&client.client, line).await;
     let context = UploadContext {
         bilibili: bilibili.clone(),
         line,
@@ -1910,7 +1998,7 @@ mosaic_config: Some(value),
 pub struct UActor {
     /// 上传消息接收器
     receiver: Receiver<UploaderMessage>,
-    /// 上传池槽位（pool2_size）：每条消息的上传流程占用一个，处理完归还
+    /// 上传池槽位（pool2_size）：仅传输分段时占用，等待下一段、退避和提交稿件均不占用
     slots: Arc<Slots>,
 }
 
@@ -1922,10 +2010,10 @@ impl UActor {
 
     /// 运行Actor主循环，处理接收到的消息
     ///
-    /// 同时处理的消息数不超过上传池容量，容量调整后立即生效。
+    /// 每个场次独立等待分段，实际传输共享可调的上传池。
     pub(crate) async fn run(self) {
         let _drain = QueuedUploadDrain(self.receiver.clone());
-        run_in_slots(self.receiver, self.slots, handle_message).await
+        run_sessions(self.receiver, self.slots, handle_message).await
     }
 }
 
@@ -1938,27 +2026,35 @@ impl Drop for QueuedUploadDrain {
     }
 }
 
-/// 按到达顺序取出消息，占到一个槽位后交给 `handle` 在独立任务里处理，处理完归还槽位。
-///
-/// 先取消息再占槽位：只有真有消息要处理时才占用，调小容量后不会有闲置却占着的槽位。
-/// 处理任务都在本函数的 `JoinSet` 里，本函数所在任务被 abort 时一并取消。
-async fn run_in_slots<M, F, Fut>(receiver: Receiver<M>, slots: Arc<Slots>, handle: F)
+// 普通自动投稿、HA 备机与补投共用文件传输槽；不改变手动投稿的独立调度。
+tokio::task_local! { static SESSION_TRANSFERS: Arc<Slots>; }
+
+pub(crate) fn with_transfer_pool<F: Future>(
+    slots: Arc<Slots>,
+    work: F,
+) -> impl Future<Output = F::Output> {
+    SESSION_TRANSFERS.scope(slots, work)
+}
+
+pub(crate) async fn session_transfer_slot() -> Option<crate::server::core::slots::Slot> {
+    let slots = SESSION_TRANSFERS.try_with(Arc::clone).ok()?;
+    Some(slots.acquire().await)
+}
+
+async fn run_sessions<M, F, Fut>(receiver: Receiver<M>, slots: Arc<Slots>, handle: F)
 where
     F: Fn(M) -> Fut,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let mut tasks = JoinSet::new();
-    while let Ok(msg) = receiver.recv().await {
-        let slot = slots.acquire().await;
-        // 回收已经结束的任务
-        while let Some(result) = tasks.try_join_next() {
-            report_task_exit(result);
+    loop {
+        tokio::select! {
+            Some(result) = tasks.join_next(), if !tasks.is_empty() => report_task_exit(result),
+            msg = receiver.recv() => match msg {
+                Ok(msg) => { tasks.spawn(with_transfer_pool(slots.clone(), handle(msg))); }
+                Err(_) => break,
+            }
         }
-        let task = handle(msg);
-        tasks.spawn(async move {
-            let _slot = slot;
-            task.await
-        });
     }
     while let Some(result) = tasks.join_next().await {
         report_task_exit(result);
@@ -2091,7 +2187,7 @@ pub(crate) fn observe_context(
 
 #[cfg(test)]
 mod upload_pool_tests {
-    use super::run_in_slots;
+    use super::{run_sessions, session_transfer_slot};
     use crate::server::core::slots::Slots;
     use std::sync::Arc;
     use std::time::Duration;
@@ -2110,18 +2206,59 @@ mod upload_pool_tests {
         assert!(next.is_err(), "不应有新的上传任务开始：{next:?}");
     }
 
+    #[tokio::test]
+    async fn idle_session_does_not_block_transfer_or_submit() {
+        let (tx, rx) = async_channel::unbounded();
+        let slots = Arc::new(Slots::new(1));
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let dispatcher = tokio::spawn(run_sessions(
+            rx,
+            slots.clone(),
+            move |(id, gate): (usize, oneshot::Receiver<()>)| {
+                let events = events_tx.clone();
+                async move {
+                    if id == 0 {
+                        {
+                            let _slot = session_transfer_slot().await;
+                            events.send("A uploaded").unwrap();
+                        }
+                        let _ = gate.await; // 等待 A 的场次结束，不占网络传输槽。
+                        events.send("A submitted").unwrap();
+                    } else {
+                        let _slot = session_transfer_slot().await;
+                        events.send("B uploading").unwrap();
+                        let _ = gate.await;
+                    }
+                }
+            },
+        ));
+        let (end_a, a) = oneshot::channel();
+        tx.send((0, a)).await.unwrap();
+        assert_eq!(next_start(&mut events).await, "A uploaded");
+        let (end_b, b) = oneshot::channel();
+        tx.send((1, b)).await.unwrap();
+        assert_eq!(next_start(&mut events).await, "B uploading");
+        end_a.send(()).unwrap();
+        assert_eq!(next_start(&mut events).await, "A submitted");
+        assert_eq!(slots.occupied(), 1);
+        end_b.send(()).unwrap();
+        drop(tx);
+        dispatcher.await.unwrap();
+    }
+
     /// 同时处理的消息数不超过上传池容量；扩容 / 缩容都立即生效，缩容不打断在跑的任务
     #[tokio::test]
     async fn uploads_stay_within_the_pool_and_resizing_applies_immediately() {
         let (tx, rx) = async_channel::bounded(16);
         let slots = Arc::new(Slots::new(1));
         let (started_tx, mut started) = mpsc::unbounded_channel();
-        let dispatcher = tokio::spawn(run_in_slots(
+        let dispatcher = tokio::spawn(run_sessions(
             rx,
             slots.clone(),
             move |(id, release): (usize, oneshot::Receiver<()>)| {
                 let started_tx = started_tx.clone();
                 async move {
+                    let _slot = session_transfer_slot().await;
                     started_tx.send(id).unwrap();
                     let _ = release.await;
                 }
@@ -2162,12 +2299,13 @@ mod upload_pool_tests {
     async fn a_panicking_upload_returns_its_slot() {
         let (tx, rx) = async_channel::bounded(16);
         let (started_tx, mut started) = mpsc::unbounded_channel();
-        let dispatcher = tokio::spawn(run_in_slots(
+        let dispatcher = tokio::spawn(run_sessions(
             rx,
             Arc::new(Slots::new(1)),
             move |id: usize| {
                 let started_tx = started_tx.clone();
                 async move {
+                    let _slot = session_transfer_slot().await;
                     started_tx.send(id).unwrap();
                     assert_ne!(id, 0, "第一条消息的处理故意 panic");
                 }
@@ -2189,13 +2327,14 @@ mod upload_pool_tests {
         let (tx, rx) = async_channel::bounded(16);
         let slots = Arc::new(Slots::new(1));
         let (started_tx, mut started) = mpsc::unbounded_channel();
-        let dispatcher = tokio::spawn(run_in_slots(
+        let dispatcher = tokio::spawn(run_sessions(
             rx,
             slots.clone(),
             move |alive: oneshot::Sender<()>| {
                 let started_tx = started_tx.clone();
                 async move {
                     let _alive = alive;
+                    let _slot = session_transfer_slot().await;
                     started_tx.send(()).unwrap();
                     std::future::pending::<()>().await;
                 }
