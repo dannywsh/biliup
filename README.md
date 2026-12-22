@@ -115,7 +115,7 @@ biliup top-reply BV1xxx <rpid> --unpin --execute
 
 `goods cart` 和 `goods attach` 仅适用于可挂载的会员购商品，不支持票务商品。两者均支持重复传入 `--query`、一次传入多个值或用英文逗号分隔多个商品；程序会先完成全部商品识别和 ID 校验。写操作默认 dry-run，传 `--execute` 才会提交。`--expected-item-id` 是 `goods attach` 的可选校验参数，`goods cart` 直接使用 `--query`，无需重复输入商品 ID。单商品挂载可传 `--frame-title`（最多 12 个 Unicode 字符）；多商品评论蓝链使用各商品展示名，不使用框下标题。Agent 操作流程见 [`skills/biliup/SKILL.md`](skills/biliup/SKILL.md)。
 
-一次可以挂载多个商品：重复传入 `--query`、一次传入多个值，或用英文逗号分隔。程序先完成全部识别和校验，再通过一次 `createCmcTask` 请求生成一条评论蓝链；请求固定使用评论来源 `fromType=3` 和评论展示位 `cmcPlaceType=12`，每条评论最多 20 个商品。各商品使用自己的 ID、展示名和主图；展示名按官方前端默认规则截取为最多 32 个 UTF-16 单元，前 9 个商品附图。`--prefix-text` 只放在第一项之前，`--postfix-text` 只放在最后一项之后，商品之间换行。多商品时 `--place-type` 必须为默认值 12，`--frame-title` 不参与评论请求。`--expected-item-id` 可传一个值应用于全部商品，也可按商品顺序传多个值。
+一次可以挂载多个商品：重复传入 `--query`、一次传入多个值，或用英文逗号分隔。程序先完成全部识别和校验，再通过一次 `createCmcTask` 请求生成一条评论蓝链；请求固定使用评论来源 `fromType=3`、蓝链样式 `blueLinkStyle=0` 和评论展示位 `cmcPlaceType=12`，每条评论最多 20 个商品。各商品使用自己的 ID 和展示名，不再发送 `imageUrl`；展示名按官方前端默认规则截取为最多 32 个 UTF-16 单元。`--prefix-text` 只放在第一项之前，`--postfix-text` 只放在最后一项之后，商品之间换行。多商品时 `--place-type` 必须为默认值 12，`--frame-title` 不参与评论请求。`--expected-item-id` 可传一个值应用于全部商品，也可按商品顺序传多个值。
 
 `fromType` 和 `cmcPlaceType` 根据挂载资源位配对，不由商品决定：官方前端的评论蓝链使用 `3+12`，视频框下使用 `7+1`，框下最多 5 个商品。biliup 多商品模式生成评论蓝链。执行时检查外层 `code`、`data.failCnt` 和逐项 `resCode`，业务失败保留接口提示并停止，不自动重试。协议依据见 [挂载资源位说明](docs/goods-cmc-protocol.md)。
 

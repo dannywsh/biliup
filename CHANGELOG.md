@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.0.22
+- 更新时间：2026.12.22
+- 修复多商品评论蓝链挂载（`createCmcTask`）：对齐当前官方带货编辑页前端（`manage-BxSSe2ok.js`），固定传入 `blueLinkStyle: 0`，且不再在评论 `detailInfos` 中发送或强校验 `imageUrl`。
+- 修复评论蓝链响应校验：`createCmcTask` 成功返回 `data.failCnt: null` 时与 `0` 一样视为成功，避免将已挂载成功的请求误报为失败。
+- 同步更新 `README.md`、`docs/goods-cmc-protocol.md` 与 `skills/biliup/SKILL.md`，补充相关回归单元测试（全部使用合成数据）。
+
 ## 0.0.21
 - 更新时间：2026.12.09
 - 同步上游 `master`（至 `v1.3.8` / `6235df6`）：新增 `edit` 子命令支持编辑已有/定时稿件资料与发布时间、自定义 UPOS 上传分片大小、按实际调度状态展示投稿队列、Fleet 统一房间管理与节点自动分派、Mesio 单房间媒体代理覆盖、媒体库独立轻量回看与录像导入帧数边界修复。

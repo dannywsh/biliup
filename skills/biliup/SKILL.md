@@ -94,7 +94,7 @@ Examples (include only benefits actually returned for the attached item):
 欧气宝箱出没中，去商品链接碰碰运气～
 ```
 
-For multiple products, use one comment blue-link via `createCmcTask`, with all products in the same `detailInfos` array: `fromType=3` and every `cmcPlaceType=12`; maximum 20 products. These values select the comment resource placement and never depend on the product. Each detail includes its own `itemId`, `title`, `anotherName`, `prefixText`, and `postfixText`; the first 9 products also include their own `main_image_url` as `imageUrl`, matching the official frontend. Display names are truncated to 32 UTF-16 units without splitting a Unicode character. The shared prefix appears once before the first link and the postfix once after the last link; products are separated by newlines. Keep `--place-type=12`; `--frame-title` is ignored for multiple products. Do not attach each product separately, or multiple comments may be created. `fromType=7` with `cmcPlaceType=1` means under-player placement (frontend maximum 5 products), not a comment. The single-product `batch/commit` flow still uses both under-player and comment placements.
+For multiple products, use one comment blue-link via `createCmcTask`, with all products in the same `detailInfos` array: `fromType=3`, `blueLinkStyle=0`, and every `cmcPlaceType=12`; maximum 20 products. These values select the comment resource placement and never depend on the product. Each detail includes its own `itemId`, `title`, `anotherName`, `prefixText`, and `postfixText`, without `imageUrl`, matching the official frontend. Display names are truncated to 32 UTF-16 units without splitting a Unicode character. The shared prefix appears once before the first link and the postfix once after the last link; products are separated by newlines. Keep `--place-type=12`; `--frame-title` is ignored for multiple products. Do not attach each product separately, or multiple comments may be created. `fromType=7` with `cmcPlaceType=1` means under-player placement (frontend maximum 5 products), not a comment. The single-product `batch/commit` flow still uses both under-player and comment placements.
 
 ```bash
 biliup goods attach BVxxxx \
@@ -158,7 +158,7 @@ Content must identify the attached SKU:
 - Accessory SKU → accessory wording; main SKU → not accessory wording.
 - Do not invent selling points absent from the product name or the user's notes.
 
-On dry-run, check `attach.cmcInfos`: for one product, confirm the `batch/commit` array has under-player and comment placements; for multiple products, confirm exactly one task with `fromType=3`, all `detailInfos` entries using `cmcPlaceType=12`, distinct product IDs and names, prefix/postfix text, and non-empty images on the first 9 products.
+On dry-run, check `attach.cmcInfos`: for one product, confirm the `batch/commit` array has under-player and comment placements; for multiple products, confirm exactly one task with `fromType=3` and `blueLinkStyle=0`, all `detailInfos` entries using `cmcPlaceType=12`, distinct product IDs and names, prefix/postfix text, and no `imageUrl`.
 
 ### Attach workflow
 

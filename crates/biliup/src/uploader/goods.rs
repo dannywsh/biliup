@@ -24,8 +24,8 @@ pub const DEFAULT_CARD_PLACE_TYPE: u32 = 12;
 const COMMENT_FROM_TYPE: u8 = 3;
 /// 官方前端默认评论商品文本的 UTF-16 长度上限。
 const COMMENT_TITLE_MAX_UNITS: usize = 32;
-/// 官方前端仅为一条评论的前九个商品设置图片。
-const MAX_COMMENT_IMAGE_GOODS: usize = 9;
+/// 评论蓝链默认样式；官方前端当前固定传入 0。
+const COMMENT_BLUE_LINK_STYLE: u8 = 0;
 /// 视频框下标题最大字符数。
 pub const UNDER_VIDEO_TITLE_MAX_CHARS: usize = 12;
 /// 单条评论蓝链允许挂载的最大商品数量。
@@ -250,7 +250,7 @@ pub fn build_attach_payload(
 /// 构造一个商品的评论蓝链详情。
 ///
 /// 输入：商品计划、评论内下标和总商品数。返回：展示位 12 的详情；
-/// 首项放前文案，末项放后文案，商品之间换行，前九项附主图。
+/// 首项放前文案，末项放后文案，商品之间换行，与官方前端一致不传 `imageUrl`。
 fn comment_detail_info(plan: &GoodsAttachPlan, index: usize, count: usize) -> Result<Value> {
     let infos = plan
         .attach_payload
@@ -270,24 +270,14 @@ fn comment_detail_info(plan: &GoodsAttachPlan, index: usize, count: usize) -> Re
     let title = truncate_utf16(name, COMMENT_TITLE_MAX_UNITS);
     let prefix = comment["prefixText"].as_str().unwrap_or("");
     let postfix = comment["postfixText"].as_str().unwrap_or("");
-    let mut detail = json!({
+    Ok(json!({
         "cmcPlaceType": DEFAULT_CARD_PLACE_TYPE,
         "itemId": required_item_id(&plan.item)?,
         "title": title,
         "anotherName": title,
         "prefixText": if index == 0 && !prefix.is_empty() { format!("{prefix}\n") } else { String::new() },
         "postfixText": if index + 1 < count { "\n" } else { postfix },
-    });
-    if index < MAX_COMMENT_IMAGE_GOODS {
-        let image_url = infos
-            .iter()
-            .find(|info| info["cmcPlaceType"] == UNDER_VIDEO_PLACE_TYPE)
-            .and_then(|info| info["imageUrl"].as_str())
-            .filter(|url| !url.trim().is_empty())
-            .ok_or_else(|| Kind::Custom("评论蓝链商品缺少主图".to_string()))?;
-        detail["imageUrl"] = json!(image_url);
-    }
-    Ok(detail)
+    }))
 }
 
 /// 按官方前端文本规则截取 UTF-16 长度，保留完整 Unicode 字符。
@@ -306,7 +296,7 @@ fn truncate_utf16(text: &str, max_units: usize) -> String {
 /// 构造一条评论蓝链的多商品挂载请求体。
 ///
 /// 输入：已完成商品识别的挂载计划、视频 AID。返回：`createCmcTask` 请求体；
-/// 多个商品共用一个 `detailInfos`，使用评论来源 3 和评论展示位 12。
+/// 多个商品共用一个 `detailInfos`，使用评论来源 3、蓝链样式 0 和评论展示位 12，且不传 `imageUrl`。
 pub fn build_cmc_task_payload(plans: &[GoodsAttachPlan], aid: u64) -> Result<Value> {
     if plans.is_empty() {
         return Err(Kind::Custom("评论蓝链至少需要一个商品".to_string()));
@@ -326,6 +316,7 @@ pub fn build_cmc_task_payload(plans: &[GoodsAttachPlan], aid: u64) -> Result<Val
         "cmcInfos": [{
             "avId": aid.to_string(),
             "fromType": COMMENT_FROM_TYPE,
+            "blueLinkStyle": COMMENT_BLUE_LINK_STYLE,
             "masTaskId": 0,
             "detailInfos": detail_infos,
         }],
@@ -336,11 +327,11 @@ pub fn build_cmc_task_payload(plans: &[GoodsAttachPlan], aid: u64) -> Result<Val
 /// 检查创建评论任务的接口响应和逐项业务结果。
 ///
 /// 输入：`createCmcTask` 响应。返回：成功时 `Ok(())`；外层错误、
-/// `data.failCnt` 非零或逐项 `resCode` 失败时返回含原始响应的错误。
+/// `data.failCnt` 为非零/非法值（`null` 与 `0` 均视为无失败）或逐项 `resCode` 失败时返回含原始响应的错误。
 fn validate_cmc_task_result(result: &Value) -> Result<()> {
     let fail_count = result.pointer("/data/failCnt");
     if json_i64(result.get("code")) != Some(0)
-        || fail_count.is_some_and(|count| json_i64(Some(count)) != Some(0))
+        || fail_count.is_some_and(|count| !count.is_null() && json_i64(Some(count)) != Some(0))
         || !collect_failed_res_codes(result).is_empty()
     {
         return Err(Kind::Custom(format!("评论蓝链挂载接口返回失败：{result}")));
@@ -1403,32 +1394,25 @@ mod tests {
         assert_eq!(payload["requestFrom"], json!(109));
         assert_eq!(payload["cmcInfos"].as_array().unwrap().len(), 1);
         assert_eq!(payload["cmcInfos"][0]["fromType"], json!(3));
+        assert_eq!(payload["cmcInfos"][0]["blueLinkStyle"], json!(0));
         let detail_infos = payload["cmcInfos"][0]["detailInfos"].as_array().unwrap();
         assert_eq!(detail_infos.len(), 2);
         assert!(detail_infos.iter().all(|info| {
             info["cmcPlaceType"] == json!(DEFAULT_CARD_PLACE_TYPE)
                 && info.get("itemId").is_some()
-                && info.get("imageUrl").is_some()
+                && info.get("imageUrl").is_none()
                 && info.get("title").is_some()
-                && info.as_object().is_some_and(|fields| fields.len() == 7)
+                && info.as_object().is_some_and(|fields| fields.len() == 6)
         }));
         assert_eq!(detail_infos[0]["itemId"], json!("10000001"));
         assert_eq!(detail_infos[0]["title"], json!("示例商品 A"));
         assert_eq!(detail_infos[0]["anotherName"], json!("示例商品 A"));
         assert_eq!(detail_infos[0]["prefixText"], json!("示例前缀\n"));
         assert_eq!(detail_infos[0]["postfixText"], json!("\n"));
-        assert_eq!(
-            detail_infos[0]["imageUrl"],
-            json!("https://example.com/first.png")
-        );
         assert_eq!(detail_infos[1]["itemId"], json!("10000002"));
         assert_eq!(detail_infos[1]["title"], json!("示例商品 B"));
         assert_eq!(detail_infos[1]["prefixText"], json!(""));
         assert_eq!(detail_infos[1]["postfixText"], json!("示例后缀"));
-        assert_eq!(
-            detail_infos[1]["imageUrl"],
-            json!("https://example.com/second.png")
-        );
     }
 
     #[test]
@@ -1463,19 +1447,14 @@ mod tests {
     }
 
     #[test]
-    fn cmc_task_payload_enforces_comment_limits_and_image_slots() {
+    fn cmc_task_payload_enforces_comment_limits_and_omits_images() {
         let plan = synthetic_comment_plan("示例商品");
         let plans = vec![plan; 20];
         let payload = build_cmc_task_payload(&plans, 123456789).unwrap();
         let details = payload["cmcInfos"][0]["detailInfos"].as_array().unwrap();
         assert_eq!(details.len(), 20);
         assert!(
-            details[..9]
-                .iter()
-                .all(|detail| detail.get("imageUrl").is_some())
-        );
-        assert!(
-            details[9..]
+            details
                 .iter()
                 .all(|detail| detail.get("imageUrl").is_none())
         );
@@ -1518,6 +1497,14 @@ mod tests {
             validate_cmc_task_result(&json!({"code": 0, "data": {"failCnt": "invalid"}})).is_err()
         );
         assert!(validate_cmc_task_result(&json!({"code": 0, "data": {"failCnt": 0}})).is_ok());
+        assert!(
+            validate_cmc_task_result(&json!({
+                "code": 0,
+                "data": {"failCnt": null, "failTips": null, "status": 0},
+                "success": true
+            }))
+            .is_ok()
+        );
     }
 
     #[test]
