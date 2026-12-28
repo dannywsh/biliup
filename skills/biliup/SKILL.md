@@ -7,7 +7,7 @@ description: Use the biliup CLI to log in, upload and download Bilibili videos, 
 
 Use this skill to install and operate `biliup`. Inspect `biliup <command> --help` (or `-h`) before generating a command. Include concrete paths for cookies, configs, covers, and videos.
 
-This repository adds `--post-upload-goods`, `--cover43`, `top-reply`, `season` (including collection creation and collection-entry title editing), and `goods` (`search`, `cart`, `attach`, and `apply-review`). Use the binary from this repo's GitHub Releases. Do not use PyPI `biliup`, `uv tool install biliup`, or upstream `biliup/biliup` releases.
+This repository adds `--post-upload-goods`, `--cover43`, `top-reply`, `season` (including collection creation and collection-entry title editing), and `goods` (`search`, `cart`, `attach`, `apply-review`, and `new-items`). Use the binary from this repo's GitHub Releases. Do not use PyPI `biliup`, `uv tool install biliup`, or upstream `biliup/biliup` releases.
 
 ## Install
 
@@ -199,6 +199,16 @@ biliup -u /absolute/path/cookies.json goods apply-review <itemId> <bvId> --execu
 ```
 
 按接口结果报告申请状态。若返回 `81104119`，说明已投稿且正在审核，不重复提交。
+
+### 拉取最新会员购商品并导出 xlsx（goods new-items）
+
+按上架日期拉取会员购新品，导出包含 `上架日期`、`SPU`、`商品类型`、`商品名称`、`商品链接`、`商品缩略图`（内存处理并嵌入单元格，不生成临时图片文件）的 `.xlsx` 文件。
+
+```bash
+biliup -u /absolute/path/cookies.json goods new-items --date 2026-12-28 --cate 手办 --output /absolute/path/items.xlsx
+```
+
+支持 `--date`（`YYYY-MM-DD`/`MM-DD`/`M月D日`/`today`/`今天`/`yesterday`/`昨天`）、`--cate`（`0/全部`、`14/限时优惠`、`1/手办`、`7/盲盒`、`3/周边`、`9/模型`、`13/图书漫画`）、`--just-hyg-self`、`--page-size`（`1..=20`）、`--max-pages`、`--output`（`.xlsx`）。`商品类型` 直接对应 `--cate` 分类名（无额外详情请求）；缩略图通过无 Cookie、带域名白名单与大小限制的客户端在内存中处理，并按纯文本写入单元格防公式注入。
 
 ## Seasons / collections
 

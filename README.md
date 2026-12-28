@@ -6,6 +6,7 @@
 - 评论置顶（`top-reply`）
 - 会员购/票务商品链接精确识别、选品车管理与视频挂载（`goods search` / `goods cart` / `goods attach`）
 - 会员购测评团申请（`goods apply-review`）
+- 会员购最新商品按天拉取并导出 xlsx（`goods new-items`）
 - 新版合集管理（`season list` / `season create` / `season episodes` / `season add` / `season edit` / `season remove` / `season sort`）
 - 给 Agent 用的 [`skills/biliup/SKILL.md`](skills/biliup/SKILL.md)
 
@@ -151,6 +152,26 @@ biliup -u /absolute/path/cookies.json goods apply-review <itemId> <bvId> --execu
 ```
 
 默认只打印请求体，不登录、不提交。`--execute` 调用 `https://mall.bilibili.com/aethas/items/content/addContent`，JSON 字段为字符串 `itemId`、`bvId`，Origin 和 Referer 使用会员购测评投稿页。接口响应会完整打印，只有 `success=true` 且 `code=0` 才视为成功；例如 `81104119` 表示已投稿且正在审核，命令返回失败并保留原提示，不自动重试。Cookie 不写入代码。
+
+### 拉取会员购最新商品（导出 xlsx）
+
+`goods new-items` 调用 `https://mall.bilibili.com/mall-c-search/home/newItems/list` 按上架日期拉取会员购新品（不发额外详情请求），在内存中并发下载并处理商品缩略图（不落地临时图片文件），输出包含 `上架日期`、`SPU`、`商品类型`、`商品名称`、`商品链接`、`商品缩略图` 六列的 `.xlsx` 文档；其中 `商品类型` 直接对应请求参数 `--cate` 的分类名称（优先取响应 `cateTabs` 匹配项）。
+
+```bash
+# 拉取服务端当天全部新品（默认分类 0/全部）
+biliup -u /absolute/path/cookies.json goods new-items
+
+# 按指定日期与分类拉取（分类支持数字 ID 或中文名）
+biliup -u /absolute/path/cookies.json goods new-items \
+  --date 2026-12-28 \
+  --cate 手办 \
+  --just-hyg-self \
+  --output /absolute/path/new_items_figure.xlsx
+```
+
+常用参数：`--date` 支持 `YYYY-MM-DD`、`MM-DD`、`M月D日`、`today`/`今天`、`yesterday`/`昨天`（默认服务端当天，北京时间）；`--cate` 支持 `0/全部`、`14/限时优惠`、`1/手办`、`7/盲盒`、`3/周边`、`9/模型`、`13/图书漫画`（默认 `0`）；`--just-hyg-self` 仅拉取自营商品；`--page-size` 范围 `1..=20`（实测接口超过 20 会返回空数据）；`--max-pages` 可限制最大扫描页数；`--output` 必须为 `.xlsx` 扩展名且不能为目录。
+
+安全策略：缩略图下载使用独立无 Cookie 客户端，仅允许 `https://` 且校验目标域名与重定向目标（仅限 `hdslb.com`/`bilibili.com` 及其子域名）；响应体流式限制大小（最大 10 MiB），图片解码限制最大宽高 `4096px` 与内存 `64 MiB`；文本单元格统一按纯文本写入，避免公式注入；超链接仅限 `https://mall.bilibili.com/`。单张缩略图下载或解码失败时不会中断导出，对应单元格会回退写入图片 URL。
 
 ## 合集管理
 

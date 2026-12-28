@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod downloader;
 pub mod entry;
+pub mod new_items_export;
 pub mod node_cli;
 pub mod server;
 pub mod tools;

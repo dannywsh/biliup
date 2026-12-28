@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.0.23
+- 更新时间：2026.12.28
+- 新增 `goods new-items` 子命令：调用 `home/newItems/list` 按上架日期拉取会员购最新商品并导出 6 列 `.xlsx` 文档（`上架日期`、`SPU`、`商品类型`、`商品名称`、`商品链接`、`商品缩略图`）。
+- 支持 `--date`（`YYYY-MM-DD`/`MM-DD`/`M月D日`/`today`/`今天`/`yesterday`/`昨天`，默认服务端当天）、`--cate`（ID 或中文名）、`--just-hyg-self`、`--page-size`（`1..=20`）、`--max-pages` 与 `--output`；`商品类型` 直接取请求分类名或响应 `cateTabs` 匹配项，不发送额外详情请求。
+- 缩略图下载与处理全程在内存中完成（无临时图片产物），使用独立无 Cookie 且复用跨平台混合 TLS 根证书的 HTTP 客户端，严格校验 HTTPS、B 站域名白名单、重定向策略、响应体大小（10 MiB）、图片解码尺寸/内存上限（`4096px` / `64 MiB`），文本单元格按纯文本写入防公式注入，最终 `.xlsx` 原子写入。
+- 同步更新 `README.md` 与 `skills/biliup/SKILL.md`，补充相关单元测试（全部使用合成数据）。
+
 ## 0.0.22
 - 更新时间：2026.12.22
 - 修复多商品评论蓝链挂载（`createCmcTask`）：对齐当前官方带货编辑页前端（`manage-BxSSe2ok.js`），固定传入 `blueLinkStyle: 0`，且不再在评论 `detailInfos` 中发送或强校验 `imageUrl`。

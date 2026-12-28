@@ -20,7 +20,8 @@ use crate::downloader::{download, generate_json};
 use crate::server::errors::{AppError, AppResult};
 use crate::server::fleet::FleetOptions;
 use crate::uploader::{
-    append, comments, edit, goods_apply_review, goods_attach, goods_cart, goods_search, list,
+    append, comments, edit, goods_apply_review, goods_attach, goods_cart, goods_new_items,
+    goods_search, list,
     login, renew, reply, season_add, season_create, season_edit, season_episodes, season_list,
     season_remove, season_sort, show, top_reply, upload_by_command, upload_by_config,
 };
@@ -353,6 +354,29 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
         Commands::Goods {
             command: GoodsCommands::Search { query },
         } => goods_search(user_cookie, query, proxy).await?,
+        Commands::Goods {
+            command:
+                GoodsCommands::NewItems {
+                    date,
+                    cate,
+                    just_hyg_self,
+                    page_size,
+                    max_pages,
+                    output,
+                },
+        } => {
+            goods_new_items(
+                user_cookie,
+                date,
+                cate,
+                just_hyg_self,
+                page_size,
+                max_pages,
+                output.map(expand_path),
+                proxy,
+            )
+            .await?
+        }
         Commands::Goods {
             command:
                 GoodsCommands::Cart {

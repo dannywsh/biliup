@@ -417,6 +417,32 @@ pub enum GoodsCommands {
         /// 商品链接或纯数字 itemId；会员购商品可直接输入 itemId 查询促销
         query: String,
     },
+    /// 按上架日期拉取会员购最新商品并导出为 xlsx（含缩略图）
+    NewItems {
+        /// 目标上架日期，支持 YYYY-MM-DD、MM-DD、M月D日、today/今天、yesterday/昨天；默认服务端当天
+        #[arg(long)]
+        date: Option<String>,
+
+        /// 分类 ID 或名称（0/全部、14/限时优惠、1/手办、7/盲盒、3/周边、9/模型、13/图书漫画）
+        #[arg(long, default_value = "0")]
+        cate: String,
+
+        /// 仅拉取会员购自营商品
+        #[arg(long)]
+        just_hyg_self: bool,
+
+        /// 单页请求条数，范围 1..=20
+        #[arg(long, default_value = "20")]
+        page_size: u32,
+
+        /// 最大扫描页数，防止“全部”分类扫描过久
+        #[arg(long)]
+        max_pages: Option<u32>,
+
+        /// 输出 xlsx 文件路径；默认 new_items_<日期>_<分类>.xlsx
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// 预览或加入商品到选品车，默认只打印将要提交的内容
     Cart {
         /// 商品链接或纯数字 itemId；可重复传入或一次传入多个值
@@ -958,5 +984,56 @@ mod review_command_tests {
             } if actual == execute));
         }
         assert!(Cli::try_parse_from(["biliup", "goods", "apply-review", "1"]).is_err());
+    }
+
+    #[test]
+    fn new_items_command_parses_defaults_and_options() {
+        let cli = Cli::try_parse_from(["biliup", "goods", "new-items"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Goods {
+                command: GoodsCommands::NewItems {
+                    date: None,
+                    ref cate,
+                    just_hyg_self: false,
+                    page_size: 20,
+                    max_pages: None,
+                    output: None,
+                }
+            } if cate == "0"
+        ));
+
+        let cli = Cli::try_parse_from([
+            "biliup",
+            "goods",
+            "new-items",
+            "--date",
+            "2026-12-28",
+            "--cate",
+            "手办",
+            "--just-hyg-self",
+            "--page-size",
+            "10",
+            "--max-pages",
+            "5",
+            "--output",
+            "out.xlsx",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Goods {
+                command: GoodsCommands::NewItems {
+                    ref date,
+                    ref cate,
+                    just_hyg_self: true,
+                    page_size: 10,
+                    max_pages: Some(5),
+                    ref output,
+                }
+            } if date.as_deref() == Some("2026-12-28")
+                && cate == "手办"
+                && output.as_deref() == Some(std::path::Path::new("out.xlsx"))
+        ));
     }
 }

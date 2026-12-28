@@ -1482,6 +1482,83 @@ pub async fn goods_apply_review(
     validate_review_application_response(&response).change_context_lazy(|| AppError::Unknown)
 }
 
+/// 拉取指定日期的会员购新品并导出为 `.xlsx` 文档。
+///
+/// 输入：Cookie 文件路径、目标日期、分类 ID 或名称、仅自营标志、每页条数、最大页数、输出路径和可选代理。
+/// 返回：打印导出摘要 JSON；参数无效、接口失败或文件写入失败时返回错误。
+#[allow(clippy::too_many_arguments)]
+pub async fn goods_new_items(
+    user_cookie: PathBuf,
+    date: Option<String>,
+    cate: String,
+    just_hyg_self: bool,
+    page_size: u32,
+    max_pages: Option<u32>,
+    output: Option<PathBuf>,
+    proxy: Option<&str>,
+) -> AppResult<()> {
+    use crate::new_items_export::{
+        default_output_path, download_thumbnails, export_new_items_xlsx, validate_output_path,
+    };
+    use biliup::uploader::new_items::{
+        NewItemsQuery, parse_new_items_category, validate_max_pages, validate_page_size,
+    };
+
+    let cate_type = parse_new_items_category(&cate).change_context_lazy(|| AppError::Unknown)?;
+    validate_page_size(page_size).change_context_lazy(|| AppError::Unknown)?;
+    validate_max_pages(max_pages).change_context_lazy(|| AppError::Unknown)?;
+    if let Some(ref path) = output {
+        validate_output_path(path)?;
+    }
+
+    let query = NewItemsQuery {
+        date,
+        cate_type,
+        page_size,
+        just_hyg_self,
+        max_pages,
+        ..NewItemsQuery::default()
+    };
+
+    let bilibili = login_by_cookies(user_cookie, proxy).await?;
+    let result = bilibili
+        .fetch_new_items_by_date(&query)
+        .await
+        .change_context_lazy(|| AppError::Unknown)?;
+
+    let date_str = result.target_date.format("%Y-%m-%d").to_string();
+    let output_path = output.unwrap_or_else(|| default_output_path(&date_str, &result.cate_name));
+    info!(
+        "拉取完成：日期={date_str} 分类={}({}) 共 {} 件商品（扫描 {} 页）",
+        result.cate_name,
+        result.cate_type,
+        result.items.len(),
+        result.pages_fetched
+    );
+    if result.truncated_by_max_pages {
+        warn!(
+            "已达到 max_pages={} 上限，结果可能不完整",
+            max_pages.unwrap_or(0)
+        );
+    }
+
+    let thumbnails = download_thumbnails(&result.items, proxy).await;
+    let embedded_images = export_new_items_xlsx(&result.items, &thumbnails, &output_path)?;
+
+    print_json(&json!({
+        "date": date_str,
+        "cateType": result.cate_type,
+        "cateName": result.cate_name,
+        "justHygSelf": just_hyg_self,
+        "totalReported": result.total_reported,
+        "pagesFetched": result.pages_fetched,
+        "truncatedByMaxPages": result.truncated_by_max_pages,
+        "itemCount": result.items.len(),
+        "embeddedImages": embedded_images,
+        "output": output_path.display().to_string(),
+    }))
+}
+
 #[cfg(test)]
 mod season_tests {
     use super::{build_season_create_payload, build_season_edit_payload};
