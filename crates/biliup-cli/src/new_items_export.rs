@@ -3,7 +3,7 @@
 //! 图片下载、解码、等比缩放、PNG 重编码及嵌入工作簿全程在内存中完成，不生成任何临时图片文件；
 //! 最终 `.xlsx` 通过同目录临时文件原子替换写入，失败时自动清理。
 
-use crate::server::errors::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
 use biliup::ReqwestClientBuilderExt;
 use biliup::uploader::new_items::{NewItemRecord, is_allowed_image_host, is_allowed_mall_host};
 use error_stack::ResultExt;

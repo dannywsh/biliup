@@ -1,62 +1,50 @@
-//! Native CLI entry point: argument parsing, logging and command dispatch.
+//! 纯 CLI 入口：参数解析、日志初始化与子命令分发。
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use biliup::uploader::util::SubmitOption;
 use clap::Parser;
-use error_stack::ResultExt;
-use futures::future::BoxFuture;
-use time::macros::format_description;
-use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, reload};
 
 use crate::LogHandle;
-use crate::cli::{Cli, Commands, GoodsCommands, SeasonCommands, expand_path};
+#[cfg(feature = "goods")]
+use crate::cli::GoodsCommands;
+use crate::cli::{Cli, Commands, SeasonCommands, expand_path};
 use crate::downloader::{download, generate_json};
-use crate::server::errors::{AppError, AppResult};
-use crate::server::fleet::FleetOptions;
+use crate::error::AppResult;
+#[cfg(feature = "goods")]
 use crate::uploader::{
-    append, comments, edit, goods_apply_review, goods_attach, goods_cart, goods_new_items,
-    goods_search, list,
-    login, renew, reply, season_add, season_create, season_edit, season_episodes, season_list,
-    season_remove, season_sort, show, top_reply, upload_by_command, upload_by_config,
+    goods_apply_review, goods_attach, goods_cart, goods_new_items, goods_search,
+};
+use crate::uploader::{
+    append, comments, edit, list, login, renew, reply, season_add, season_create, season_edit,
+    season_episodes, season_list, season_remove, season_sort, show, top_reply, upload_by_command,
+    upload_by_config,
 };
 
-pub const DEFAULT_LOG_FILTER: &str = "tower_http=debug,info";
-pub const LOG_FILE: &str = "ds_update.log";
+pub const DEFAULT_LOG_FILTER: &str = "info";
 
 static LOG_HANDLE: OnceLock<LogHandle> = OnceLock::new();
 
-/// Fills in the default subcommand: no subcommand, or the legacy `start`, means `server`.
-pub fn with_default_command<I, T>(args: I) -> Vec<OsString>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString>,
-{
-    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    match args.len() {
-        0 => args.extend(["biliup".into(), "server".into()]),
-        1 => args.push("server".into()),
-        _ if args[1] == "start" => args[1] = "server".into(),
-        _ => {}
-    }
-    args
-}
-
-/// Parses command-line arguments (including `argv[0]`) after applying [`with_default_command`].
+/// 解析命令行参数（包含 `argv[0]`）。
+///
+/// 输入：命令行参数迭代器。
+/// 返回：解析后的 [`Cli`] 或 `clap::Error`。
 pub fn parse<I, T>(args: I) -> Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
-    T: Into<OsString>,
+    T: Into<OsString> + Clone,
 {
-    Cli::try_parse_from(with_default_command(args))
+    Cli::try_parse_from(args)
 }
 
-/// An explicit `--rust-log` wins over `RUST_LOG`, which wins over [`DEFAULT_LOG_FILTER`].
+/// 确定日志过滤规则：显式 `--rust-log` > 环境变量 `RUST_LOG` > 默认 `info`。
+///
+/// 输入：CLI 参数值与环境变量值。
+/// 返回：最终过滤表达式字符串。
 pub fn log_filter_directives(cli_value: Option<&str>, env_value: Option<&str>) -> String {
     cli_value
         .or(env_value.filter(|value| !value.trim().is_empty()))
@@ -64,85 +52,44 @@ pub fn log_filter_directives(cli_value: Option<&str>, env_value: Option<&str>) -
         .to_owned()
 }
 
-pub fn writes_log_file(command: &Commands) -> bool {
-    matches!(command, Commands::Server { .. })
-}
-
-/// Keeps the log file writer alive; drop it only after the command has finished.
-pub struct Logging {
-    handle: LogHandle,
-    _file_guard: Option<WorkerGuard>,
-}
-
-impl Logging {
-    pub fn handle(&self) -> LogHandle {
-        self.handle.clone()
-    }
-}
-
-/// Initialises logging for `cli`: console output, plus `ds_update.log` in the
-/// working directory for the `server` command.
-pub fn init_tracing(cli: &Cli) -> Logging {
-    let env = std::env::var("RUST_LOG").ok();
-    init_tracing_with(
-        &log_filter_directives(cli.rust_log.as_deref(), env.as_deref()),
-        writes_log_file(&cli.command),
-    )
-}
-
-/// Installs the global subscriber on the first call. Later calls in the same
-/// process keep the existing layers and only
-/// swap the filter.
-pub fn init_tracing_with(filter: &str, log_file: bool) -> Logging {
+/// 初始化控制台日志订阅器（同一进程内重复调用时仅热更新过滤规则）。
+///
+/// 输入：`filter` 为 `EnvFilter` 表达式。
+/// 返回：用于热更新过滤规则的 [`LogHandle`]。
+pub fn init_tracing_with(filter: &str) -> LogHandle {
     if let Some(handle) = LOG_HANDLE.get() {
         let _ = handle.modify(|current| *current = EnvFilter::new(filter));
-        return Logging {
-            handle: handle.clone(),
-            _file_guard: None,
-        };
+        return handle.clone();
     }
 
-    let timer = tracing_subscriber::fmt::time::LocalTime::new(format_description!(
-        "[year]-[month]-[day] [hour]:[minute]:[second]"
-    ));
     let (filter_layer, handle) = reload::Layer::new(EnvFilter::new(filter));
-
-    let (file_layer, file_guard) = if log_file {
-        let file_appender = tracing_appender::rolling::never(".", LOG_FILE);
-        let (file_writer, file_guard) = tracing_appender::non_blocking(file_appender);
-        let file_layer = tracing_subscriber::fmt::layer()
-            .with_timer(timer.clone())
-            .with_writer(file_writer)
-            .with_ansi(false);
-        (Some(file_layer), Some(file_guard))
-    } else {
-        (None, None)
-    };
-
     let installed = tracing_subscriber::registry()
         .with(filter_layer)
-        .with(tracing_subscriber::fmt::layer().with_timer(timer))
-        .with(file_layer)
+        .with(tracing_subscriber::fmt::layer().without_time())
         .try_init()
         .is_ok();
     if installed {
         let _ = LOG_HANDLE.set(handle.clone());
     }
-    Logging {
-        handle,
-        _file_guard: file_guard,
-    }
+    handle
 }
 
-/// Initialises logging and runs the command described by `cli`.
+/// 初始化日志并执行 `cli` 指定的子命令。
+///
+/// 输入：已解析的 [`Cli`]。
+/// 返回：命令执行结果。
 pub async fn run(cli: Cli) -> AppResult<()> {
-    let logging = init_tracing(&cli);
-    dispatch(cli, logging.handle()).await
+    let env = std::env::var("RUST_LOG").ok();
+    let filter = log_filter_directives(cli.rust_log.as_deref(), env.as_deref());
+    let _log_handle = init_tracing_with(&filter);
+    dispatch(cli).await
 }
 
-/// Runs the command described by `cli`. Logging must already be initialised;
-/// `log_handle` lets the Web UI change the log level at runtime.
-pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
+/// 分发并执行已解析的 CLI 子命令。
+///
+/// 输入：已解析的 [`Cli`]。
+/// 返回：命令执行结果。
+pub async fn dispatch(cli: Cli) -> AppResult<()> {
     let user_cookie = expand_path(cli.user_cookie);
     let proxy = cli.proxy.as_deref();
 
@@ -222,39 +169,6 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
             split_size,
             split_time,
         } => download(&url, output, split_size, split_time).await?,
-        Commands::Server {
-            bind,
-            port,
-            auth,
-            secure_session_cookie,
-            config,
-            controller,
-            relay_listen,
-            relay_url,
-        } => {
-            serve(ServeOptions {
-                bind,
-                port,
-                auth,
-                secure_session_cookie,
-                config,
-                user_cookie,
-                work_dir: None,
-                log_handle,
-                listener: None,
-                shutdown: None,
-                ffmpeg: None,
-                render_tools_dir: None,
-                fleet: FleetOptions {
-                    controller,
-                    relay_listen,
-                    relay_urls: relay_url,
-                },
-            })
-            .await?
-        }
-        Commands::User { action } => crate::web_user_cli::run(action).await?,
-        Commands::Node { action } => crate::node_cli::run(action).await?,
         Commands::TopReply {
             vid,
             rpid,
@@ -343,6 +257,7 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
             )
             .await?
         }
+        #[cfg(feature = "goods")]
         Commands::Goods {
             command:
                 GoodsCommands::ApplyReview {
@@ -351,9 +266,11 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
                     execute,
                 },
         } => goods_apply_review(user_cookie, item_id, bv_id, execute, proxy).await?,
+        #[cfg(feature = "goods")]
         Commands::Goods {
             command: GoodsCommands::Search { query },
         } => goods_search(user_cookie, query, proxy).await?,
+        #[cfg(feature = "goods")]
         Commands::Goods {
             command:
                 GoodsCommands::NewItems {
@@ -377,6 +294,7 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
             )
             .await?
         }
+        #[cfg(feature = "goods")]
         Commands::Goods {
             command:
                 GoodsCommands::Cart {
@@ -385,6 +303,7 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
                     execute,
                 },
         } => goods_cart(user_cookie, query, index, execute, proxy).await?,
+        #[cfg(feature = "goods")]
         Commands::Goods {
             command:
                 GoodsCommands::Attach {
@@ -438,104 +357,9 @@ pub async fn dispatch(cli: Cli, log_handle: LogHandle) -> AppResult<()> {
     Ok(())
 }
 
-/// Options for [`serve`]; the fields mirror `biliup server`.
-pub struct ServeOptions {
-    pub bind: String,
-    pub port: u16,
-    pub auth: bool,
-    pub secure_session_cookie: bool,
-    pub config: Option<PathBuf>,
-    pub user_cookie: PathBuf,
-    /// The server keeps `data/`, `ds_update.log` and recordings relative to the
-    /// working directory. When set, the directory is created and the whole
-    /// process switches to it before the server starts.
-    pub work_dir: Option<PathBuf>,
-    pub log_handle: LogHandle,
-    /// Serve on this already-bound socket instead of binding `bind`:`port`, so
-    /// the host knows the actual port (e.g. after falling back to port 0).
-    pub listener: Option<std::net::TcpListener>,
-    /// Stop the server when this future completes. When set, the server does
-    /// not install its own Ctrl+C / SIGTERM handlers; the host owns signals.
-    pub shutdown: Option<BoxFuture<'static, ()>>,
-    /// An ffmpeg shipped with the host (the desktop app passes the one in its
-    /// installer). Used when the `ffmpeg_path` setting is empty, before `PATH`.
-    pub ffmpeg: Option<PathBuf>,
-    /// Render tools directory shipped with the host: the `fonts/` shared by
-    /// the danmaku preview and FFmpeg. (Danmaku conversion is built in.)
-    pub render_tools_dir: Option<PathBuf>,
-    /// Fleet controller options (`--controller`, `--relay-listen`, `--relay-url`).
-    /// By default the controller is ready while local recording stays unmanaged;
-    /// existing `data/node.json` or a join ticket selects the node role instead.
-    pub fleet: FleetOptions,
-}
-
-/// Runs the Web server until shutdown. It only needs a tokio runtime, so an
-/// embedding host (e.g. the desktop app) can spawn it on its own runtime after
-/// calling [`init_tracing_with`].
-pub async fn serve(opts: ServeOptions) -> AppResult<()> {
-    if let Some(dir) = &opts.work_dir {
-        std::fs::create_dir_all(dir)
-            .and_then(|()| std::env::set_current_dir(dir))
-            .change_context(AppError::Unknown)
-            .attach_with(|| format!("could not switch to work dir {}", dir.display()))?;
-    }
-    crate::tools::set_bundled_ffmpeg(opts.ffmpeg);
-    crate::tools::set_bundled_render_tools(opts.render_tools_dir);
-    let listener = match opts.listener {
-        Some(listener) => listener
-            .set_nonblocking(true)
-            .and_then(|()| tokio::net::TcpListener::from_std(listener))
-            .change_context(AppError::Unknown)?,
-        None => crate::bind((&opts.bind, opts.port), opts.auth).await?,
-    };
-    crate::serve_on(
-        listener,
-        opts.auth,
-        opts.secure_session_cookie,
-        opts.log_handle,
-        opts.config,
-        opts.user_cookie,
-        opts.fleet,
-        opts.shutdown,
-    )
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn normalized(args: &[&str]) -> Vec<String> {
-        with_default_command(args.iter().copied())
-            .into_iter()
-            .map(|arg| arg.into_string().unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn default_command_is_server() {
-        assert_eq!(normalized(&[]), ["biliup", "server"]);
-        assert_eq!(normalized(&["biliup"]), ["biliup", "server"]);
-        assert_eq!(
-            normalized(&["biliup", "start", "--port", "1"]),
-            ["biliup", "server", "--port", "1"]
-        );
-        assert_eq!(normalized(&["biliup", "renew"]), ["biliup", "renew"]);
-        assert_eq!(normalized(&["biliup", "--help"]), ["biliup", "--help"]);
-        assert_eq!(
-            normalized(&["biliup", "-u", "start"]),
-            ["biliup", "-u", "start"]
-        );
-    }
-
-    #[test]
-    fn parse_without_arguments_starts_server() {
-        let cli = parse(["biliup"]).unwrap();
-        assert!(matches!(cli.command, Commands::Server { port: 19159, .. }));
-        assert!(cli.rust_log.is_none());
-        let cli = parse(["biliup", "start", "--port", "0"]).unwrap();
-        assert!(matches!(cli.command, Commands::Server { port: 0, .. }));
-    }
 
     #[test]
     fn help_and_version_are_errors_with_zero_exit_code() {
@@ -549,7 +373,7 @@ mod tests {
 
     #[test]
     fn explicit_rust_log_overrides_env() {
-        let cli = parse(["biliup", "--rust-log", "debug", "server"]).unwrap();
+        let cli = parse(["biliup", "--rust-log", "debug", "renew"]).unwrap();
         assert_eq!(cli.rust_log.as_deref(), Some("debug"));
         assert_eq!(
             log_filter_directives(cli.rust_log.as_deref(), Some("warn")),
@@ -562,16 +386,5 @@ mod tests {
         assert_eq!(log_filter_directives(None, Some("warn")), "warn");
         assert_eq!(log_filter_directives(None, Some(" ")), DEFAULT_LOG_FILTER);
         assert_eq!(log_filter_directives(None, None), DEFAULT_LOG_FILTER);
-    }
-
-    #[test]
-    fn log_file_is_written_only_by_the_server_command() {
-        let server = parse(["biliup"]).unwrap();
-        let renew = parse(["biliup", "renew"]).unwrap();
-        let list = parse(["biliup", "list"]).unwrap();
-
-        assert!(writes_log_file(&server.command));
-        assert!(!writes_log_file(&renew.command));
-        assert!(!writes_log_file(&list.command));
     }
 }

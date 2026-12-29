@@ -1,6 +1,6 @@
 ---
 name: biliup
-description: Use the biliup CLI to log in, upload and download Bilibili videos, run the WebUI/recorder, list archives, manage comments (comments, reply, top-reply), manage新版合集 (season list, create, episodes, add, edit, remove, sort), inspect Membership Shop promotions by itemId, add Membership Shop goods to the selection cart, attach Membership Shop or ticketing goods by mall URL, ticketing-page id, or itemId (goods search, goods cart, goods attach), export daily Membership Shop new items to xlsx (goods new-items), and apply for Membership Shop review teams (goods apply-review). Use for B站会员购促销查询、新品导出 xlsx、商品挂载、票务挂载、选品车、视频框下、带货编辑或申请测评团; not for posting ordinary comments or title-based product search.
+description: Use the biliup CLI to log in, upload and download Bilibili videos, list archives, manage comments (comments, reply, top-reply), manage新版合集 (season list, create, episodes, add, edit, remove, sort), inspect Membership Shop promotions by itemId, add Membership Shop goods to the selection cart, attach Membership Shop or ticketing goods by mall URL, ticketing-page id, or itemId (goods search, goods cart, goods attach), export daily Membership Shop new items to xlsx (goods new-items), and apply for Membership Shop review teams (goods apply-review). Use for B站会员购促销查询、新品导出 xlsx、商品挂载、票务挂载、选品车、视频框下、带货编辑或申请测评团; not for posting ordinary comments or title-based product search.
 ---
 
 # biliup
@@ -239,15 +239,6 @@ biliup season sort --season-id <season_id> --section-id <section_id> \
 
 After `season create` succeeds, use `season list` to obtain the new collection's section ID, then use `season add` to add videos. For `season edit`, only the episode title is updated. For `season sort`, pass every episode in the target section in its desired order. The CLI does not automatically add newly uploaded videos to a collection. Never print or paste cookie contents, CSRF tokens, account IDs, or real video IDs into logs, tests, or reports.
 
-## Server
-
-```bash
-biliup server --auth
-biliup server --bind 0.0.0.0 --port 19159 --auth
-biliup server --config config.toml
-nohup biliup server --auth &
-```
-
 ## Commands
 
 ```text
@@ -256,6 +247,7 @@ renew
 upload
 append
 show
+edit
 comments
 reply
 top-reply
@@ -263,6 +255,5 @@ goods
 season
 dump-flv
 download
-server
 list
 ```

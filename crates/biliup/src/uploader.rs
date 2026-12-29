@@ -13,8 +13,10 @@ use std::task::{Context, Poll};
 
 pub mod bilibili;
 pub mod credential;
+#[cfg(feature = "goods")]
 pub mod goods;
 pub mod line;
+#[cfg(feature = "goods")]
 pub mod new_items;
 pub mod season;
 pub mod util;

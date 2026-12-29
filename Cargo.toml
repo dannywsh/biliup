@@ -3,13 +3,11 @@ members = [
     "crates/biliup",
     "crates/biliup-cli",
     "crates/stream-gears",
-    "crates/danmaku",
-    "crates/danmaku-factory",
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.0.24"
+version = "0.0.25"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }

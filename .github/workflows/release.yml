@@ -88,13 +88,6 @@ jobs:
           ref: ${{ needs.prepare.outputs.sha }}
           submodules: true
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - name: Build frontend
-        run: |
-          npm install
-          npm run build
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

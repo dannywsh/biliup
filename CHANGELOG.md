@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.0.25
+- 更新时间：2026.12.29
+- 新增默认开启的 `goods` feature（`biliup` 与 `biliup-cli`）：控制全部 `goods` 子命令及 `rust_xlsxwriter`/`image` 依赖，支持通过 `--no-default-features` 构建更精简的纯投稿/合集/评论 CLI。
+- 彻底移除直播录制引擎（`mesio`/`rust-srec`）、弹幕（`danmaku`/`danmaku-factory`）、多机 Fleet（`iroh`/`noq`）、WebUI 服务（`server`/`user`/SQLite/切片工作台/自动切片）、桌面端壳（`tauri-app`）与前端静态资源构建，Release 全量重编耗时由 `12m 19s` 降至 `2m 00s`，产物由 `65 MB` 降至 `12 MB`。
+- 抽取纯 CLI 错误类型 `error.rs`，精简 `release.yml`（移除前端构建步骤），同步更新 `README.md` 与 `skills/biliup/SKILL.md`。
+
 ## 0.0.24
 - 更新时间：2026.12.29
 - 修复 `goods new-items` 默认 `--cate 0`（全部）模式下 `商品类型` 列全部显示为 `全部` 的问题：改为直接聚合 `手办`、`盲盒`、`模型`、`周边`、`图书漫画` 五个分类并按 `SPU` 去重（跨分类以 `" / "` 合并），不再请求 `cateType=0` 接口。

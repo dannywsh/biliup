@@ -1,14 +1,16 @@
 # biliup
 
-本仓库是 [biliup/biliup](https://github.com/biliup/biliup) 的分支。保留上游的 B 站登录、投稿、稿件查询、评论、下载和 Web 录制服务，并增加：
+本仓库是 [biliup/biliup](https://github.com/biliup/biliup) 的分支，精简移除了直播录制引擎、弹幕、多机 Fleet、WebUI 服务与桌面端壳，仅保留纯 CLI 能力，并增加：
 
 - 创作中心 Web v3「视频带货 · 投稿后再添加商品」（`--post-upload-goods`）
 - 评论置顶（`top-reply`）
-- 会员购/票务商品链接精确识别、选品车管理与视频挂载（`goods search` / `goods cart` / `goods attach`）
-- 会员购测评团申请（`goods apply-review`）
-- 会员购最新商品按天拉取并导出 xlsx（`goods new-items`）
+- 会员购/票务商品链接精确识别、选品车管理与视频挂载（`goods search` / `goods cart` / `goods attach`，由默认开启的 `goods` feature 控制）
+- 会员购测评团申请（`goods apply-review`，`goods` feature）
+- 会员购最新商品按天拉取并导出 xlsx（`goods new-items`，`goods` feature）
 - 新版合集管理（`season list` / `season create` / `season episodes` / `season add` / `season edit` / `season remove` / `season sort`）
 - 给 Agent 用的 [`skills/biliup/SKILL.md`](skills/biliup/SKILL.md)
+
+不需要 `goods` 相关子命令及 `rust_xlsxwriter`/`image` 依赖时，可使用 `cargo build --release --bin biliup --no-default-features` 构建更精简的纯投稿/合集/评论 CLI。
 
 请使用本仓库 [Releases](https://github.com/dannywsh/biliup/releases/latest) 里的 `biliup`。PyPI 的 `biliup`、`uv tool install biliup`、以及上游 [biliup/biliup](https://github.com/biliup/biliup) 的 Release 都没有上述能力。
 

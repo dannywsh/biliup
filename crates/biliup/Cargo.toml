@@ -52,7 +52,9 @@ axum = "0.8"
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
+default = ["goods"]
 cli = ["clap"]
+goods = []
 
 [target.'cfg(target_os = "android")'.dependencies]
 reqwest = { workspace = true, features = ["native-tls-vendored"] }

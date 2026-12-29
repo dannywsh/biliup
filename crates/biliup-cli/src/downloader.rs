@@ -1,7 +1,8 @@
+use crate::error::{AppError, AppResult};
 use biliup::ReqwestClientBuilderExt;
-use crate::server::common::construct_headers;
-use crate::server::errors::{AppError, AppResult};
 use biliup::client::StatelessClient;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use std::str::FromStr;
 use biliup::downloader::flv_parser::{
     SoundFormat, TagData, aac_audio_packet_header, header, script_data, tag_data, tag_header,
 };
@@ -15,7 +16,7 @@ use biliup::downloader::util::{LifecycleFile, Segmentable};
 use biliup::downloader::{hls, live};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use error_stack::{Report, ResultExt};
-use reqwest::header::{ACCEPT_ENCODING, HeaderValue};
+use reqwest::header::ACCEPT_ENCODING;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::PathBuf;
 use tracing::{info, warn};
@@ -71,6 +72,24 @@ pub async fn download(
             ))))
         }
     }
+}
+
+/// 将字符串键值映射转换为 `reqwest::header::HeaderMap`。
+///
+/// 输入：`hash_map` 为原始请求头键值表。
+/// 返回：解析后的 `HeaderMap`；存在非法头名或值时返回错误描述。
+fn construct_headers(
+    hash_map: &std::collections::HashMap<String, String>,
+) -> Result<HeaderMap, String> {
+    let mut headers = HeaderMap::new();
+    for (key, value) in hash_map {
+        let name =
+            HeaderName::from_str(key).map_err(|e| format!("invalid header name {key:?}: {e}"))?;
+        let value = HeaderValue::from_str(value)
+            .map_err(|e| format!("invalid header value for {key:?}: {e}"))?;
+        headers.insert(name, value);
+    }
+    Ok(headers)
 }
 
 async fn download_stream(

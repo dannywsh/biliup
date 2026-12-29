@@ -3,9 +3,7 @@ use biliup::uploader::util::SubmitOption;
 use clap::{Parser, Subcommand};
 
 use crate::UploadLine;
-use crate::server::fleet::RelayListen;
 use std::path::PathBuf;
-use url::Url;
 
 /// 扩展路径中的 ~ 为用户主目录
 pub fn expand_path(path: PathBuf) -> PathBuf {
@@ -33,7 +31,7 @@ pub struct Cli {
     #[arg(short, long, default_value = "cookies.json")]
     pub user_cookie: PathBuf,
 
-    /// 日志过滤规则，如 debug；不指定时读取环境变量 RUST_LOG，都没有则为 tower_http=debug,info
+    /// 日志过滤规则，如 debug；不指定时读取环境变量 RUST_LOG，默认为 info
     #[arg(long)]
     pub rust_log: Option<String>,
 }
@@ -183,6 +181,7 @@ pub enum Commands {
         command: SeasonCommands,
     },
     /// 搜索商品，或挂载到已发布视频
+    #[cfg(feature = "goods")]
     Goods {
         #[command(subcommand)]
         command: GoodsCommands,
@@ -207,53 +206,6 @@ pub enum Commands {
         /// 按照时间分割视频
         #[arg(long)]
         split_time: Option<humantime::Duration>,
-    },
-    /// 启动web服务，默认端口19159
-    Server {
-        /// Specify bind address
-        #[arg(short, long, default_value = "127.0.0.1")]
-        bind: String,
-
-        /// Port to use
-        #[arg(short, long, default_value = "19159")]
-        port: u16,
-
-        /// 开启登录密码认证
-        #[arg(long, default_value = "false")]
-        auth: bool,
-
-        /// 为会话 Cookie 附加 Secure 属性。仅当通过 HTTPS 反向代理访问 Web UI 时开启；
-        /// 直接通过 HTTP 远程访问时开启会导致浏览器丢弃登录态
-        #[arg(long, default_value = "false")]
-        secure_session_cookie: bool,
-
-        /// 使用 biliup 1.0.7 风格配置文件启动录制
-        #[arg(short, long, value_name = "FILE")]
-        config: Option<PathBuf>,
-
-        /// 显式以 Fleet 控制面运行（默认自动开启；已有节点身份时作为节点运行）
-        #[arg(long)]
-        controller: bool,
-
-        /// 控制面内嵌 relay 的 TCP 监听地址（默认 0.0.0.0:19160），节点必须能连到它；
-        /// off 表示不起内嵌 relay，此时必须用 --relay-url 指定外部 relay。作为节点运行时忽略
-        #[arg(long, value_name = "ADDR|off")]
-        relay_listen: Option<RelayListen>,
-
-        /// 写进加入票据的 relay 地址，可重复；不给时自动列出本机网卡地址。
-        /// 用于域名、端口转发、反向代理或外部 relay。作为节点运行时忽略
-        #[arg(long, value_name = "URL")]
-        relay_url: Vec<Url>,
-    },
-    /// 管理 Web 界面的登录用户（在 biliup 服务的工作目录下执行，直接读写 data/data.sqlite3）
-    User {
-        #[command(subcommand)]
-        action: UserAction,
-    },
-    /// 把这台机器加入 Fleet 控制面或退出（在 biliup 服务的工作目录下执行，读写 data/node.json）
-    Node {
-        #[command(subcommand)]
-        action: NodeAction,
     },
     /// 列出所有已上传的视频
     List {
@@ -389,17 +341,7 @@ pub enum SeasonCommands {
     },
 }
 
-#[derive(Subcommand)]
-pub enum UserAction {
-    /// 列出所有 Web 用户
-    List,
-    /// 重置某个 Web 用户的密码并让其所有会话失效；新密码从终端提示输入，或从标准输入读一行
-    ResetPassword {
-        /// 用户名（大小写不敏感）
-        username: String,
-    },
-}
-
+#[cfg(feature = "goods")]
 #[derive(Subcommand)]
 pub enum GoodsCommands {
     /// 申请会员购测评团，默认预览请求
@@ -498,22 +440,6 @@ pub enum GoodsCommands {
         #[arg(long)]
         execute: bool,
     },
-}
-
-#[derive(Subcommand)]
-pub enum NodeAction {
-    /// 用控制面「添加节点」给出的票据加入；成功后重启 biliup server 生效
-    Join {
-        /// 以 bfleet 开头的加入票据
-        ticket: String,
-        /// 允许控制面下发的房间使用钩子（各 *processor 与 ffmpeg 参数，等于允许在本机执行命令）
-        #[arg(long)]
-        allow_hooks: bool,
-    },
-    /// 通知控制面移除本节点，并删除本地凭据 data/node.json
-    Leave,
-    /// 查看本机的节点凭据（不连控制面）
-    Status,
 }
 
 fn human_size(s: &str) -> Result<u64, String> {
@@ -628,102 +554,12 @@ mod tests {
     }
 
     #[test]
-    fn server_defaults_to_loopback_and_default_cookie_file() {
-        let cli = Cli::try_parse_from(["biliup", "server"]).unwrap();
-
-        assert_eq!(cli.user_cookie, Path::new("cookies.json"));
-        assert!(matches!(
-            cli.command,
-            Commands::Server {
-                ref bind,
-                auth: false,
-                secure_session_cookie: false,
-                ..
-            } if bind == "127.0.0.1"
-        ));
-    }
-
-    #[test]
-    fn fleet_server_flags_parse() {
-        use crate::server::fleet::RelayListen;
-        let cli = Cli::try_parse_from(["biliup", "server"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Server {
-                controller: false,
-                relay_listen: None,
-                ref relay_url,
-                ..
-            } if relay_url.is_empty()
-        ));
-        let cli = Cli::try_parse_from([
-            "biliup",
-            "server",
-            "--controller",
-            "--relay-listen",
-            "off",
-            "--relay-url",
-            "http://relay.example.com:19160",
-            "--relay-url",
-            "http://10.0.0.2:19160",
-        ])
-        .unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Server {
-                controller: true,
-                relay_listen: Some(RelayListen::Off),
-                ref relay_url,
-                ..
-            } if relay_url.len() == 2
-        ));
-        assert!(Cli::try_parse_from(["biliup", "server", "--relay-listen", "nope"]).is_err());
-    }
-
-    #[test]
-    fn node_subcommands_parse() {
-        let cli =
-            Cli::try_parse_from(["biliup", "node", "join", "bfleetabc", "--allow-hooks"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::Node {
-                action: super::NodeAction::Join { ref ticket, allow_hooks: true }
-            } if ticket == "bfleetabc"
-        ));
-        for (name, leave) in [("leave", true), ("status", false)] {
-            let cli = Cli::try_parse_from(["biliup", "node", name]).unwrap();
-            let Commands::Node { action } = cli.command else {
-                panic!("not a node command")
-            };
-            assert_eq!(matches!(action, super::NodeAction::Leave), leave);
-        }
-    }
-
-    #[test]
-    fn user_subcommands_parse() {
-        let cli = Cli::try_parse_from(["biliup", "user", "reset-password", "biliup"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::User {
-                action: super::UserAction::ResetPassword { ref username }
-            } if username == "biliup"
-        ));
-        let cli = Cli::try_parse_from(["biliup", "user", "list"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Commands::User {
-                action: super::UserAction::List
-            }
-        ));
-    }
-
-    #[test]
-    fn server_preserves_an_explicit_cookie_file() {
+    fn preserves_an_explicit_cookie_file() {
         let cli = Cli::try_parse_from([
             "biliup",
             "--user-cookie",
             "/tmp/private-account.json",
-            "server",
+            "renew",
         ])
         .unwrap();
 
@@ -888,6 +724,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "goods")]
     #[test]
     fn goods_search_parses_query() {
         let cli = Cli::try_parse_from(["biliup", "goods", "search", "示例商品"]).unwrap();
@@ -900,6 +737,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "goods")]
     #[test]
     fn goods_attach_defaults_to_dry_run() {
         let cli = Cli::try_parse_from([
@@ -926,6 +764,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "goods")]
     #[test]
     fn goods_attach_accepts_execute_and_item_guard() {
         let cli = Cli::try_parse_from([
@@ -966,7 +805,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "goods"))]
 mod review_command_tests {
     use super::*;
     use clap::Parser;

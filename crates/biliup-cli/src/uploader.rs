@@ -1,10 +1,11 @@
 use crate::UploadLine;
-use crate::server::errors::{AppError, AppResult};
+use crate::error::{AppError, AppResult};
 use crate::upload_lock::UploadLock;
 use biliup::client::StatelessClient;
 use biliup::error::Kind;
 use biliup::uploader::bilibili::{Archive, ArchiveEdit, BiliBili, Studio, Vid, Video};
 use biliup::uploader::credential::{Credential, LoginInfo, save_login_info};
+#[cfg(feature = "goods")]
 use biliup::uploader::goods::{
     DEFAULT_CARD_PLACE_TYPE, GoodsAttachOptions, MAX_COMMENT_GOODS, build_cmc_task_payload,
     collect_failed_res_codes, summarize_goods_item,
@@ -19,6 +20,7 @@ use dialoguer::Select;
 use dialoguer::theme::ColorfulTheme;
 use error_stack::ResultExt;
 use futures::{Stream, StreamExt};
+#[cfg(feature = "goods")]
 use image::Luma;
 use indicatif::{ProgressBar, ProgressStyle};
 use qrcode::QrCode;
@@ -721,6 +723,7 @@ pub async fn season_sort(
 ///
 /// 输入：`user_cookie` 登录文件、`query` 商品链接或 itemId、`proxy` 可选代理。
 /// 返回：打印链接识别出的商品列表，不执行标题模糊搜索。
+#[cfg(feature = "goods")]
 pub async fn goods_search(
     user_cookie: PathBuf,
     query: String,
@@ -743,6 +746,7 @@ pub async fn goods_search(
 ///
 /// 输入：登录文件、商品链接或 itemId、候选下标和执行标志。
 /// 返回：未加 `--execute` 时打印识别商品与请求预览；执行后打印每个商品的接口结果。
+#[cfg(feature = "goods")]
 pub async fn goods_cart(
     user_cookie: PathBuf,
     queries: Vec<String>,
@@ -806,6 +810,7 @@ pub async fn goods_cart(
 /// 输入：登录文件、稿件号、商品链接或 itemId、候选下标、展示位、卡片文案、视频框下标题、可选商品 ID 白名单、是否真正提交。
 /// 返回：未加 `--execute` 时只打印将要提交的内容；提交后打印接口响应和 `finalResult`。
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "goods")]
 pub async fn goods_attach(
     user_cookie: PathBuf,
     vid: Vid,
@@ -939,6 +944,7 @@ pub async fn goods_attach(
 /// 展开商品参数，支持重复参数、空白分隔和逗号分隔的商品链接。
 ///
 /// 输入：命令行收集到的原始商品参数。返回：去除空值后的商品查询列表。
+#[cfg(feature = "goods")]
 fn expand_goods_queries(raw_queries: Vec<String>) -> AppResult<Vec<String>> {
     let queries = raw_queries
         .into_iter()
@@ -965,7 +971,7 @@ fn print_json(value: &Value) -> AppResult<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "goods"))]
 mod goods_attach_tests {
     use super::expand_goods_queries;
 
@@ -1330,13 +1336,17 @@ pub async fn login_by_qrcode(credential: Credential) -> AppResult<LoginInfo> {
         .light_color(unicode::Dense1x2::Dark)
         .build();
     println!("{}", image);
-    // Render the bits into an image.
-    let image = code.render::<Luma<u8>>().build();
-    println!(
-        "在Windows下建议使用Windows Terminal(支持utf8，可完整显示二维码)\n否则可能无法正常显示，此时请打开./qrcode.png扫码"
-    );
-    // Save the image.
-    image.save("qrcode.png").unwrap();
+    #[cfg(feature = "goods")]
+    {
+        println!(
+            "在Windows下建议使用Windows Terminal(支持utf8，可完整显示二维码)\n否则可能无法正常显示，此时请打开./qrcode.png扫码"
+        );
+        // Save the image.
+        let image = code.render::<Luma<u8>>().build();
+        image.save("qrcode.png").unwrap();
+    }
+    #[cfg(not(feature = "goods"))]
+    println!("在Windows下建议使用Windows Terminal(支持utf8，可完整显示二维码)");
     credential
         .login_by_qrcode(value)
         .await
@@ -1457,6 +1467,7 @@ impl Stream for Progressbar {
 
 /// 预览或提交测评团申请。输入：Cookie 文件、商品 ID、BV 号、执行标志、代理。
 /// 返回：打印请求或完整响应；参数或业务失败时返回错误。
+#[cfg(feature = "goods")]
 pub async fn goods_apply_review(
     user_cookie: PathBuf,
     item_id: String,
@@ -1486,6 +1497,7 @@ pub async fn goods_apply_review(
 ///
 /// 输入：Cookie 文件路径、目标日期、分类 ID 或名称、仅自营标志、每页条数、最大页数、输出路径和可选代理。
 /// 返回：打印导出摘要 JSON；参数无效、接口失败或文件写入失败时返回错误。
+#[cfg(feature = "goods")]
 #[allow(clippy::too_many_arguments)]
 pub async fn goods_new_items(
     user_cookie: PathBuf,

@@ -1,5 +1,5 @@
 use biliup_cli::entry;
-use biliup_cli::server::errors::AppResult;
+use biliup_cli::error::AppResult;
 
 #[tokio::main]
 async fn main() -> AppResult<()> {
