@@ -4,7 +4,8 @@ use super::bilibili::BiliBili;
 use crate::error::{Kind, Result};
 use chrono::{Datelike, FixedOffset, NaiveDate, TimeZone};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use url::Url;
 
 const NEW_ITEMS_LIST_URL: &str = "https://mall.bilibili.com/mall-c-search/home/newItems/list";
@@ -22,6 +23,16 @@ pub const DEFAULT_NEW_ITEMS_TAB_TYPE: u32 = 1;
 pub const DEFAULT_NEW_ITEMS_PAGE_SIZE: u32 = 20;
 /// 会员购新品接口实测可用的最大每页条数（超过 20 会返回空 days）。
 pub const MAX_NEW_ITEMS_PAGE_SIZE: u32 = 20;
+/// 列表接口遇到临时网关错误（502/503/504）时的最大重试次数。
+const LIST_REQUEST_MAX_RETRIES: u32 = 3;
+/// `--cate 0`（全部）时直接聚合的分类列表（不请求 `cateType=0` 接口）。
+pub const ALL_AGGREGATE_CATEGORIES: &[(u32, &str)] = &[
+    (1, "手办"),
+    (7, "盲盒"),
+    (9, "模型"),
+    (3, "周边"),
+    (13, "图书漫画"),
+];
 
 /// 已知的会员购新品分类表。
 pub const KNOWN_NEW_ITEMS_CATEGORIES: &[(u32, &str)] = &[
@@ -73,7 +84,7 @@ pub struct NewItemRecord {
     pub release_date_str: String,
     /// 商品 SPU（即接口 `itemsId`，仅允许纯数字）。
     pub spu_id: String,
-    /// 商品类型（直接对应请求的 `cateType` 分类名称，不发额外详情请求）。
+    /// 商品类型（对应所属分类名称；`全部` 聚合模式下跨分类重复商品以 `" / "` 合并）。
     pub item_type: String,
     /// 商品名称。
     pub name: String,
@@ -323,6 +334,35 @@ pub fn is_allowed_image_host(host: &str) -> bool {
         || lower.ends_with(".bilibili.com")
 }
 
+/// 将商品并入聚合列表：新 SPU 追加记录，已存在 SPU 合并其分类名称。
+///
+/// 输入：`items` 为已收集商品列表，`spu_index` 为 `SPU -> 下标` 索引表，
+/// `record` 为待并入商品（其 `item_type` 已填入当前分类名）。
+/// 返回：无。
+pub fn merge_new_item_record(
+    items: &mut Vec<NewItemRecord>,
+    spu_index: &mut HashMap<String, usize>,
+    record: NewItemRecord,
+) {
+    if let Some(&idx) = spu_index.get(&record.spu_id) {
+        let existing_type = &mut items[idx].item_type;
+        if !record.item_type.is_empty()
+            && !existing_type.split(" / ").any(|part| part == record.item_type)
+        {
+            if existing_type.is_empty() {
+                *existing_type = record.item_type;
+            } else {
+                existing_type.push_str(" / ");
+                existing_type.push_str(&record.item_type);
+            }
+        }
+        return;
+    }
+    let idx = items.len();
+    spu_index.insert(record.spu_id.clone(), idx);
+    items.push(record);
+}
+
 /// 判断商品 SPU 是否为合法的非空纯数字 ID。
 ///
 /// 输入：`spu_id` 为待校验字符串。
@@ -505,35 +545,56 @@ pub fn extract_new_items_page(response: &Value) -> Result<NewItemsPage> {
 }
 
 impl BiliBili {
-    /// 请求会员购「每日上新」接口的指定页。
+    /// 请求会员购「每日上新」接口的指定页（对 502/503/504 等临时网关错误自动重试）。
     ///
     /// 输入：`page_num` 为页码（从 1 开始），`query` 为筛选参数。
     /// 返回：接口返回的完整 JSON 对象。
     pub async fn fetch_new_items_page(&self, page_num: u32, query: &NewItemsQuery) -> Result<Value> {
         let body = build_new_items_request_body(page_num, query);
-        let response = self
-            .client
-            .post(NEW_ITEMS_LIST_URL)
-            .header("User-Agent", NEW_ITEMS_USER_AGENT)
-            .header("Origin", NEW_ITEMS_ORIGIN)
-            .header("Referer", NEW_ITEMS_REFERER)
-            .header("Accept", "application/json, text/plain, */*")
-            .json(&body)
-            .send()
-            .await?;
-        Self::json_from_response(response).await
+        let mut attempt = 0;
+        loop {
+            let response = self
+                .client
+                .post(NEW_ITEMS_LIST_URL)
+                .header("User-Agent", NEW_ITEMS_USER_AGENT)
+                .header("Origin", NEW_ITEMS_ORIGIN)
+                .header("Referer", NEW_ITEMS_REFERER)
+                .header("Accept", "application/json, text/plain, */*")
+                .json(&body)
+                .send()
+                .await?;
+            let status = response.status();
+            if matches!(status.as_u16(), 502 | 503 | 504) && attempt + 1 < LIST_REQUEST_MAX_RETRIES {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt))).await;
+                continue;
+            }
+            return Self::json_from_response(response).await;
+        }
     }
 
-    /// 按目标日期自动翻页拉取会员购新品并去重。
+    /// 拉取单个分类在目标日期内的全部商品。
     ///
-    /// 输入：`query` 为包含日期、分类、自营开关、每页条数与最大扫描页数的查询参数。
-    /// 返回：包含目标日期所有已拉取商品的 [`NewItemsResult`]。
-    pub async fn fetch_new_items_by_date(&self, query: &NewItemsQuery) -> Result<NewItemsResult> {
-        validate_page_size(query.page_size)?;
-        validate_max_pages(query.max_pages)?;
-
+    /// 输入：`cate_type` 为分类 ID，`fallback_name` 为分类默认名，`query` 为公共查询参数，
+    /// `fixed_target_date` 为已解析的固定目标日期（首批请求时为 `None`）。
+    /// 返回：`(目标日期, 分类名, total, 扫描页数, 是否触及 max_pages, 商品列表)`。
+    async fn fetch_single_category_by_date(
+        &self,
+        cate_type: u32,
+        fallback_name: &str,
+        query: &NewItemsQuery,
+        fixed_target_date: Option<NaiveDate>,
+    ) -> Result<(NaiveDate, String, Option<u64>, u32, bool, Vec<NewItemRecord>)> {
+        let cate_query = NewItemsQuery {
+            date: query.date.clone(),
+            cate_type,
+            tab_type: query.tab_type,
+            page_size: query.page_size,
+            just_hyg_self: query.just_hyg_self,
+            max_pages: query.max_pages,
+        };
         let mut page_num: u32 = 1;
-        let mut target_date: Option<NaiveDate> = None;
+        let mut target_date = fixed_target_date;
         let mut total_reported: Option<u64> = None;
         let mut resolved_cate_name: Option<String> = None;
         let mut seen_spu: HashSet<String> = HashSet::new();
@@ -542,7 +603,7 @@ impl BiliBili {
         let mut pages_fetched: u32;
 
         loop {
-            let raw = self.fetch_new_items_page(page_num, query).await?;
+            let raw = self.fetch_new_items_page(page_num, &cate_query).await?;
             let page = extract_new_items_page(&raw)?;
             pages_fetched = page_num;
 
@@ -593,14 +654,71 @@ impl BiliBili {
             page_num += 1;
         }
 
-        let cate_name = resolved_cate_name
-            .unwrap_or_else(|| new_items_category_name(query.cate_type));
+        let cate_name = resolved_cate_name.unwrap_or_else(|| fallback_name.to_string());
         for item in &mut items {
             item.item_type = cate_name.clone();
         }
         let resolved_date = target_date.unwrap_or_else(current_china_date);
+        Ok((
+            resolved_date,
+            cate_name,
+            total_reported,
+            pages_fetched,
+            truncated_by_max_pages,
+            items,
+        ))
+    }
+
+    /// 按目标日期自动翻页拉取会员购新品并去重。
+    ///
+    /// 指定 `--cate 0`（全部）时不请求 `cateType=0` 接口，而是依次拉取
+    /// `手办`、`盲盒`、`模型`、`周边`、`图书漫画` 五个分类并按 SPU 合并去重；
+    /// 指定具体分类时仅拉取对应分类。
+    ///
+    /// 输入：`query` 为包含日期、分类、自营开关、每页条数与最大扫描页数的查询参数。
+    /// 返回：包含目标日期所有已拉取商品的 [`NewItemsResult`]。
+    pub async fn fetch_new_items_by_date(&self, query: &NewItemsQuery) -> Result<NewItemsResult> {
+        validate_page_size(query.page_size)?;
+        validate_max_pages(query.max_pages)?;
+
+        if query.cate_type == DEFAULT_NEW_ITEMS_CATE_TYPE {
+            let mut target_date: Option<NaiveDate> = None;
+            let mut total_pages: u32 = 0;
+            let mut any_truncated = false;
+            let mut items: Vec<NewItemRecord> = Vec::new();
+            let mut spu_index: HashMap<String, usize> = HashMap::new();
+
+            for &(sub_cate_id, sub_cate_name) in ALL_AGGREGATE_CATEGORIES {
+                let (resolved_date, _name, _total, pages, truncated, sub_items) = self
+                    .fetch_single_category_by_date(sub_cate_id, sub_cate_name, query, target_date)
+                    .await?;
+                if target_date.is_none() {
+                    target_date = Some(resolved_date);
+                }
+                total_pages = total_pages.saturating_add(pages);
+                any_truncated |= truncated;
+                for record in sub_items {
+                    merge_new_item_record(&mut items, &mut spu_index, record);
+                }
+            }
+
+            return Ok(NewItemsResult {
+                target_date: target_date.unwrap_or_else(current_china_date),
+                cate_type: query.cate_type,
+                cate_name: new_items_category_name(query.cate_type),
+                total_reported: None,
+                pages_fetched: total_pages,
+                truncated_by_max_pages: any_truncated,
+                items,
+            });
+        }
+
+        let fallback_name = new_items_category_name(query.cate_type);
+        let (target_date, cate_name, total_reported, pages_fetched, truncated_by_max_pages, items) =
+            self.fetch_single_category_by_date(query.cate_type, &fallback_name, query, None)
+                .await?;
         Ok(NewItemsResult {
-            target_date: resolved_date,
+            target_date,
             cate_type: query.cate_type,
             cate_name,
             total_reported,
@@ -719,6 +837,33 @@ mod tests {
         });
         let page = extract_new_items_page(&payload).unwrap();
         assert_eq!(page.current_cate_name.as_deref(), Some("手办"));
+    }
+
+    #[test]
+    fn merges_duplicate_spus_across_categories_without_repeating_labels() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let make = |spu: &str, item_type: &str| NewItemRecord {
+            release_date: date,
+            release_date_str: "2026-12-29".to_string(),
+            spu_id: spu.to_string(),
+            item_type: item_type.to_string(),
+            name: "测试商品".to_string(),
+            item_url: format!(
+                "https://mall.bilibili.com/neul-next/detailuniversal/detail.html?itemsId={spu}"
+            ),
+            image_url: String::new(),
+        };
+
+        let mut items = Vec::new();
+        let mut index = HashMap::new();
+        merge_new_item_record(&mut items, &mut index, make("100", "手办"));
+        merge_new_item_record(&mut items, &mut index, make("200", "盲盒"));
+        merge_new_item_record(&mut items, &mut index, make("200", "模型"));
+        merge_new_item_record(&mut items, &mut index, make("200", "盲盒"));
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].item_type, "手办");
+        assert_eq!(items[1].item_type, "盲盒 / 模型");
     }
 
     #[test]

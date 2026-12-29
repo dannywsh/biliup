@@ -336,7 +336,7 @@ pub fn export_new_items_xlsx(
         .set_column_width(1, 14.0)
         .change_context_lazy(|| AppError::Unknown)?;
     worksheet
-        .set_column_width(2, 14.0)
+        .set_column_width(2, 16.0)
         .change_context_lazy(|| AppError::Unknown)?;
     worksheet
         .set_column_width(3, 48.0)

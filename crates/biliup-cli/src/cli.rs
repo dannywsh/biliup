@@ -435,7 +435,7 @@ pub enum GoodsCommands {
         #[arg(long, default_value = "20")]
         page_size: u32,
 
-        /// 最大扫描页数，防止“全部”分类扫描过久
+        /// 每个分类的最大扫描页数（默认 `--cate 0` 时按五个子分类分别生效）
         #[arg(long)]
         max_pages: Option<u32>,
 

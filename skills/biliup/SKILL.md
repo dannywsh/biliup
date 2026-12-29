@@ -1,6 +1,6 @@
 ---
 name: biliup
-description: Use the biliup CLI to log in, upload and download Bilibili videos, run the WebUI/recorder, list archives, manage comments (comments, reply, top-reply), manage新版合集 (season list, create, episodes, add, edit, remove, sort), inspect Membership Shop promotions by itemId, add Membership Shop goods to the selection cart, and attach Membership Shop or ticketing goods by mall URL, ticketing-page id, or itemId (goods search, goods cart, goods attach), and apply for Membership Shop review teams (goods apply-review). Use for B站会员购促销查询、商品挂载、票务挂载、选品车、视频框下、带货编辑或申请测评团; not for posting ordinary comments or title-based product search.
+description: Use the biliup CLI to log in, upload and download Bilibili videos, run the WebUI/recorder, list archives, manage comments (comments, reply, top-reply), manage新版合集 (season list, create, episodes, add, edit, remove, sort), inspect Membership Shop promotions by itemId, add Membership Shop goods to the selection cart, attach Membership Shop or ticketing goods by mall URL, ticketing-page id, or itemId (goods search, goods cart, goods attach), export daily Membership Shop new items to xlsx (goods new-items), and apply for Membership Shop review teams (goods apply-review). Use for B站会员购促销查询、新品导出 xlsx、商品挂载、票务挂载、选品车、视频框下、带货编辑或申请测评团; not for posting ordinary comments or title-based product search.
 ---
 
 # biliup
@@ -39,7 +39,7 @@ If `$HOME/.local/bin` is not on `PATH`, call the binary by full path. Confirm `b
 - Model figures/手办: use `--tid 210` (「动画 → 模玩·周边」).
 - Exhibition videos: use `--tid 21` (「生活 → 日常」).
 
-For the creator-center option 商业推广 → 视频带货 → 投稿后再添加商品, use `--submit web --post-upload-goods`. The flag generates a random `adorder_id` in the same range as the web page and sets `adorder_type: 2`. Use it only with `--submit web`; APP and Bcut reject it. Pass `--cover` (16:9) and `--cover43` (4:3 homepage cover) together when both images exist.
+For the creator-center option 商业推广 → 视频带货 → 投稿后再添加商品, use `--submit web --post-upload-goods`. Use it only with `--submit web`; APP and Bcut reject it. Pass `--cover` (16:9) and `--cover43` (4:3 homepage cover) together when both images exist.
 
 ```bash
 biliup upload \
@@ -94,7 +94,7 @@ Examples (include only benefits actually returned for the attached item):
 欧气宝箱出没中，去商品链接碰碰运气～
 ```
 
-For multiple products, use one comment blue-link via `createCmcTask`, with all products in the same `detailInfos` array: `fromType=3`, `blueLinkStyle=0`, and every `cmcPlaceType=12`; maximum 20 products. These values select the comment resource placement and never depend on the product. Each detail includes its own `itemId`, `title`, `anotherName`, `prefixText`, and `postfixText`, without `imageUrl`, matching the official frontend. Display names are truncated to 32 UTF-16 units without splitting a Unicode character. The shared prefix appears once before the first link and the postfix once after the last link; products are separated by newlines. Keep `--place-type=12`; `--frame-title` is ignored for multiple products. Do not attach each product separately, or multiple comments may be created. `fromType=7` with `cmcPlaceType=1` means under-player placement (frontend maximum 5 products), not a comment. The single-product `batch/commit` flow still uses both under-player and comment placements.
+For multiple products, pass all products in one `goods attach` command (maximum 20) to generate a single comment blue-link. Keep `--place-type=12`; `--frame-title` is ignored for multiple products. `--prefix-text` appears once before the first link and `--postfix-text` once after the last link, with products separated by newlines. Do not attach each product separately, or multiple comments may be created.
 
 ```bash
 biliup goods attach BVxxxx \
@@ -107,9 +107,9 @@ biliup goods attach BVxxxx \
 
 `goods search` accepts a full `https://mall.bilibili.com/` product URL, a ticketing page `https://show.bilibili.com/platform/detail.html?id=<数字>`, or a numeric `itemId`. It returns richer public detail fields: Membership Shop brand/category/attributes/images, or ticketing city/venue/address/dates/price/merchant/images/description. It does not accept a product-name keyword. `goods attach --query` remains for mountable Membership Shop goods only. For a ticketing page, the `id` query parameter is the ticketing `itemId` (for example `...?id=1004629` → `1004629`).
 
-Numeric `itemId` is converted to a Membership Shop URL and checked exactly. Do not fall back to title search or UP 主小店 search. If the user only has a product name, ask for an itemId, mall URL, or ticketing page that contains `id`.
+`goods search` matches Membership Shop products exactly by URL or numeric `itemId`. Do not fall back to title search or UP 主小店 search. If the user only has a product name, ask for an itemId, mall URL, or ticketing page that contains `id`.
 
-Once `itemId` is known, always pass `--expected-item-id`. `vid` may be av or bv; the command resolves AID internally.
+Once `itemId` is known, always pass `--expected-item-id`. `vid` may be av or bv.
 
 ```bash
 biliup goods search 12345678
@@ -125,7 +125,7 @@ Success output includes `itemId`, `goodsName`, `sourceType` (`5` for Membership 
 
 Use `biliup goods search <itemId>` when the user wants product activity or discount information and has a numeric Membership Shop itemId. The result includes `promotions` with direct activity prices, activity types (including 欧气宝箱), coupon activity, new-user coupon package data when returned, and SKU-level prices, stock, and activity tags. For URLs, the same fields are included when the URL resolves to a Membership Shop product.
 
-Use the returned fields to verify status, dates, thresholds, account eligibility, SKU applicability, and stock. When the user asks for a complete promotion explanation, report relevant dates and coupon conditions accurately. For short audience-facing sales copy, distill the most appealing verified benefit; coupon usability dates and every threshold are usually unnecessary. Treat coupon availability and new-user packages as account-dependent; do not state a threshold coupon as a guaranteed final price. Check SKU-level stock and `canAddCart` before describing which variants are currently purchasable. If the richer mobile detail endpoint is unavailable, `goods search` falls back to the older public details endpoint, whose promotion fields may be empty.
+Use the returned fields to verify status, dates, thresholds, account eligibility, SKU applicability, and stock. When the user asks for a complete promotion explanation, report relevant dates and coupon conditions accurately. For short audience-facing sales copy, distill the most appealing verified benefit; coupon usability dates and every threshold are usually unnecessary. Treat coupon availability and new-user packages as account-dependent; do not state a threshold coupon as a guaranteed final price. Check SKU-level stock and `canAddCart` before describing which variants are currently purchasable. Promotion fields may be empty when detailed promotion data is unavailable.
 
 ### Review state before attach
 
@@ -158,7 +158,7 @@ Content must identify the attached SKU:
 - Accessory SKU → accessory wording; main SKU → not accessory wording.
 - Do not invent selling points absent from the product name or the user's notes.
 
-On dry-run, check `attach.cmcInfos`: for one product, confirm the `batch/commit` array has under-player and comment placements; for multiple products, confirm exactly one task with `fromType=3` and `blueLinkStyle=0`, all `detailInfos` entries using `cmcPlaceType=12`, distinct product IDs and names, prefix/postfix text, and no `imageUrl`.
+On dry-run, confirm the planned product IDs, placements, display names, and prefix/postfix text before running `--execute`.
 
 ### Attach workflow
 
@@ -202,17 +202,23 @@ biliup -u /absolute/path/cookies.json goods apply-review <itemId> <bvId> --execu
 
 ### 拉取最新会员购商品并导出 xlsx（goods new-items）
 
-按上架日期拉取会员购新品，导出包含 `上架日期`、`SPU`、`商品类型`、`商品名称`、`商品链接`、`商品缩略图`（内存处理并嵌入单元格，不生成临时图片文件）的 `.xlsx` 文件。
+按上架日期拉取会员购新品并导出为 `.xlsx`（含 `上架日期`、`SPU`、`商品类型`、`商品名称`、`商品链接`、`商品缩略图`）。
 
 ```bash
 biliup -u /absolute/path/cookies.json goods new-items --date 2026-12-28 --cate 手办 --output /absolute/path/items.xlsx
 ```
 
-支持 `--date`（`YYYY-MM-DD`/`MM-DD`/`M月D日`/`today`/`今天`/`yesterday`/`昨天`）、`--cate`（`0/全部`、`14/限时优惠`、`1/手办`、`7/盲盒`、`3/周边`、`9/模型`、`13/图书漫画`）、`--just-hyg-self`、`--page-size`（`1..=20`）、`--max-pages`、`--output`（`.xlsx`）。`商品类型` 直接对应 `--cate` 分类名（无额外详情请求）；缩略图通过无 Cookie、带域名白名单与大小限制的客户端在内存中处理，并按纯文本写入单元格防公式注入。
+常用参数：
+- `--date`：支持 `YYYY-MM-DD`、`MM-DD`、`M月D日`、`today`/`今天`、`yesterday`/`昨天`，默认当天。
+- `--cate`：支持 `0/全部`、`14/限时优惠`、`1/手办`、`7/盲盒`、`3/周边`、`9/模型`、`13/图书漫画`；默认 `0` 会汇总 `手办`、`盲盒`、`模型`、`周边`、`图书漫画` 五个分类。
+- `--just-hyg-self`：仅拉取自营商品。
+- `--page-size`：每页条数，范围 `1..=20`（默认 `20`）。
+- `--max-pages`：每个分类的最大扫描页数。
+- `-o, --output`：输出 `.xlsx` 文件路径。
 
 ## Seasons / collections
 
-`season list` and `season episodes` are read-only. `season create`, `season add`, `season edit`, `season remove`, and `season sort` are dry-run by default and require `--execute` for the write request. `season create` calls Bilibili's creator-center `season/add` endpoint with a title, description, uploaded cover URL, and price. Keep the IDs distinct:
+`season list` and `season episodes` are read-only. `season create`, `season add`, `season edit`, `season remove`, and `season sort` are dry-run by default and require `--execute` for the write request. `season create` takes `--title`, `--desc`, `--cover` (an uploaded cover URL), and optional `--season-price`. Keep the IDs distinct:
 
 - `season_id`: the collection ID from `season list`.
 - `section_id`: the collection section ID from `season list`.
@@ -231,7 +237,7 @@ biliup season sort --season-id <season_id> --section-id <section_id> \
   --episode-id <episode_id_1> --episode-id <episode_id_2> --execute
 ```
 
-After `season create` succeeds, use `season list` to obtain the new collection's section ID, then use `season add` to add videos. For `season edit`, the CLI first reads the target section and preserves the full episode object while replacing only `title`. For `season sort`, pass every episode in the target section in its desired order. The CLI does not automatically add newly uploaded videos to a collection. Never print or paste cookie contents, CSRF tokens, account IDs, or real video IDs into logs, tests, or reports.
+After `season create` succeeds, use `season list` to obtain the new collection's section ID, then use `season add` to add videos. For `season edit`, only the episode title is updated. For `season sort`, pass every episode in the target section in its desired order. The CLI does not automatically add newly uploaded videos to a collection. Never print or paste cookie contents, CSRF tokens, account IDs, or real video IDs into logs, tests, or reports.
 
 ## Server
 

@@ -155,7 +155,7 @@ biliup -u /absolute/path/cookies.json goods apply-review <itemId> <bvId> --execu
 
 ### 拉取会员购最新商品（导出 xlsx）
 
-`goods new-items` 调用 `https://mall.bilibili.com/mall-c-search/home/newItems/list` 按上架日期拉取会员购新品（不发额外详情请求），在内存中并发下载并处理商品缩略图（不落地临时图片文件），输出包含 `上架日期`、`SPU`、`商品类型`、`商品名称`、`商品链接`、`商品缩略图` 六列的 `.xlsx` 文档；其中 `商品类型` 直接对应请求参数 `--cate` 的分类名称（优先取响应 `cateTabs` 匹配项）。
+`goods new-items` 调用 `https://mall.bilibili.com/mall-c-search/home/newItems/list` 按上架日期拉取会员购新品（不发逐件详情请求），在内存中并发下载并处理商品缩略图（不落地临时图片文件），输出包含 `上架日期`、`SPU`、`商品类型`、`商品名称`、`商品链接`、`商品缩略图` 六列的 `.xlsx` 文档。指定具体 `--cate` 时仅请求该分类并直接写入分类名；使用默认 `--cate 0`（全部）时不请求 `cateType=0` 接口，而是直接拉取 `手办`、`盲盒`、`模型`、`周边`、`图书漫画` 五个分类并按 `SPU` 合并去重（跨分类商品以 `" / "` 拼接）。
 
 ```bash
 # 拉取服务端当天全部新品（默认分类 0/全部）
