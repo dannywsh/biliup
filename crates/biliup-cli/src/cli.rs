@@ -359,6 +359,23 @@ pub enum GoodsCommands {
         /// 商品链接或纯数字 itemId；会员购商品可直接输入 itemId 查询促销
         query: String,
     },
+    /// 获取票务项目详情长图及相关图片素材并下载到本地（无需登录）
+    TicketImages {
+        /// 票务链接（show.bilibili.com）或纯数字项目 ID
+        query: String,
+
+        /// 输出目录路径；默认 ./ticket_images_<项目ID>
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+
+        /// 仅提取/下载详情长图（performance_desc.list 与 description 中的图片）
+        #[arg(long)]
+        detail_only: bool,
+
+        /// 仅打印素材 URL 清单，不下载到本地
+        #[arg(long)]
+        list_only: bool,
+    },
     /// 按上架日期拉取会员购最新商品并导出为 xlsx（含缩略图）
     NewItems {
         /// 目标上架日期，支持 YYYY-MM-DD、MM-DD、M月D日、today/今天、yesterday/昨天；默认服务端当天

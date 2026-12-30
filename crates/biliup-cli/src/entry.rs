@@ -18,6 +18,7 @@ use crate::error::AppResult;
 #[cfg(feature = "goods")]
 use crate::uploader::{
     goods_apply_review, goods_attach, goods_cart, goods_new_items, goods_search,
+    goods_ticket_images,
 };
 use crate::uploader::{
     append, comments, edit, list, login, renew, reply, season_add, season_create, season_edit,
@@ -270,6 +271,16 @@ pub async fn dispatch(cli: Cli) -> AppResult<()> {
         Commands::Goods {
             command: GoodsCommands::Search { query },
         } => goods_search(user_cookie, query, proxy).await?,
+        #[cfg(feature = "goods")]
+        Commands::Goods {
+            command:
+                GoodsCommands::TicketImages {
+                    query,
+                    output,
+                    detail_only,
+                    list_only,
+                },
+        } => goods_ticket_images(query, output.map(expand_path), detail_only, list_only, proxy).await?,
         #[cfg(feature = "goods")]
         Commands::Goods {
             command:

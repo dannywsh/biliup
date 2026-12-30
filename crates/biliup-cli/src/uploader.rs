@@ -1497,6 +1497,195 @@ pub async fn goods_apply_review(
 ///
 /// 输入：Cookie 文件路径、目标日期、分类 ID 或名称、仅自营标志、每页条数、最大页数、输出路径和可选代理。
 /// 返回：打印导出摘要 JSON；参数无效、接口失败或文件写入失败时返回错误。
+/// 从图片 URL 推导文件扩展名，回退到响应 Content-Type。
+#[cfg(feature = "goods")]
+fn ticket_image_extension(url: &str, content_type: Option<&str>) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    if path.ends_with(".png") {
+        "png"
+    } else if path.ends_with(".jpeg") {
+        "jpeg"
+    } else if path.ends_with(".jpg") {
+        "jpg"
+    } else if path.ends_with(".webp") {
+        "webp"
+    } else if path.ends_with(".gif") {
+        "gif"
+    } else if let Some(ct) = content_type {
+        let ct = ct.to_ascii_lowercase();
+        if ct.contains("png") {
+            "png"
+        } else if ct.contains("webp") {
+            "webp"
+        } else if ct.contains("gif") {
+            "gif"
+        } else {
+            "jpg"
+        }
+    } else {
+        "jpg"
+    }
+}
+
+/// 收集需要下载的票务图片列表（带分类前缀，便于按顺序保存）。
+#[cfg(feature = "goods")]
+fn collect_ticket_image_targets(detail: &Value, detail_only: bool) -> Vec<(String, String)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut targets = Vec::new();
+    let mut push = |label: String, url: &str| {
+        let url = url.trim();
+        if !url.is_empty() && seen.insert(url.to_string()) {
+            targets.push((label, url.to_string()));
+        }
+    };
+
+    if detail_only {
+        if let Some(list) = detail.get("detailImages").and_then(Value::as_array) {
+            for (idx, item) in list.iter().enumerate() {
+                if let Some(url) = item.as_str() {
+                    push(format!("detail_{:02}", idx + 1), url);
+                }
+            }
+        }
+        return targets;
+    }
+
+    if let Some(url) = detail.get("cover").and_then(Value::as_str) {
+        push("cover".to_string(), url);
+    }
+    if let Some(url) = detail.get("banner").and_then(Value::as_str) {
+        push("banner".to_string(), url);
+    }
+    if let Some(list) = detail.get("detailImages").and_then(Value::as_array) {
+        for (idx, item) in list.iter().enumerate() {
+            if let Some(url) = item.as_str() {
+                push(format!("detail_{:02}", idx + 1), url);
+            }
+        }
+    }
+    if let Some(url) = detail.get("venueImage").and_then(Value::as_str) {
+        push("venue".to_string(), url);
+    }
+    if let Some(list) = detail.get("guestImages").and_then(Value::as_array) {
+        for (idx, item) in list.iter().enumerate() {
+            if let Some(url) = item.as_str() {
+                push(format!("guest_{:02}", idx + 1), url);
+            }
+        }
+    }
+    if let Some(list) = detail.get("images").and_then(Value::as_array) {
+        for (idx, item) in list.iter().enumerate() {
+            if let Some(url) = item.as_str() {
+                push(format!("extra_{:02}", idx + 1), url);
+            }
+        }
+    }
+    targets
+}
+
+/// 获取票务项目详情长图及相关图片素材（无需登录），默认下载到本地目录。
+#[cfg(feature = "goods")]
+pub async fn goods_ticket_images(
+    query: String,
+    output: Option<PathBuf>,
+    detail_only: bool,
+    list_only: bool,
+    proxy: Option<&str>,
+) -> AppResult<()> {
+    use biliup::uploader::goods::fetch_ticket_public_detail;
+
+    let stateless = StatelessClient::new(reqwest::header::HeaderMap::new(), proxy);
+    let detail = fetch_ticket_public_detail(&stateless.client, &query)
+        .await
+        .change_context_lazy(|| AppError::Unknown)?;
+
+    let item_id = detail
+        .get("itemsId")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let targets = collect_ticket_image_targets(&detail, detail_only);
+
+    if list_only {
+        return print_json(&json!({
+            "itemId": item_id,
+            "name": detail.get("name"),
+            "detailOnly": detail_only,
+            "total": targets.len(),
+            "cover": detail.get("cover"),
+            "banner": detail.get("banner"),
+            "venueImage": detail.get("venueImage"),
+            "detailImages": detail.get("detailImages"),
+            "guestImages": detail.get("guestImages"),
+            "images": targets.iter().map(|(_, url)| url).collect::<Vec<_>>(),
+        }));
+    }
+
+    let out_dir = output.unwrap_or_else(|| PathBuf::from(format!("ticket_images_{item_id}")));
+    std::fs::create_dir_all(&out_dir).change_context_lazy(|| {
+        AppError::Custom(format!("创建输出目录失败: {}", out_dir.display()))
+    })?;
+
+    let mut downloaded = Vec::with_capacity(targets.len());
+    let mut failed = Vec::new();
+    for (idx, (label, url)) in targets.iter().enumerate() {
+        let resp = stateless
+            .client
+            .get(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            )
+            .header("Referer", "https://show.bilibili.com/")
+            .send()
+            .await;
+        match resp {
+            Ok(response) if response.status().is_success() => {
+                let content_type = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                match response.bytes().await {
+                    Ok(bytes) => {
+                        let ext = ticket_image_extension(url, content_type.as_deref());
+                        let file_name = format!("{:02}_{label}.{ext}", idx + 1);
+                        let file_path = out_dir.join(&file_name);
+                        if let Err(err) = std::fs::write(&file_path, &bytes) {
+                            failed.push(json!({ "url": url, "error": err.to_string() }));
+                        } else {
+                            downloaded.push(json!({
+                                "label": label,
+                                "url": url,
+                                "path": file_path.display().to_string(),
+                                "bytes": bytes.len(),
+                            }));
+                        }
+                    }
+                    Err(err) => failed.push(json!({ "url": url, "error": err.to_string() })),
+                }
+            }
+            Ok(response) => {
+                failed.push(json!({ "url": url, "error": format!("HTTP {}", response.status()) }));
+            }
+            Err(err) => {
+                failed.push(json!({ "url": url, "error": err.to_string() }));
+            }
+        }
+    }
+
+    print_json(&json!({
+        "itemId": item_id,
+        "name": detail.get("name"),
+        "outputDir": out_dir.display().to_string(),
+        "detailOnly": detail_only,
+        "total": targets.len(),
+        "downloadedCount": downloaded.len(),
+        "failedCount": failed.len(),
+        "downloaded": downloaded,
+        "failed": failed,
+    }))
+}
+
 #[cfg(feature = "goods")]
 #[allow(clippy::too_many_arguments)]
 pub async fn goods_new_items(

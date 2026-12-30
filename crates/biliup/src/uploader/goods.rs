@@ -1,7 +1,7 @@
 use super::bilibili::{BiliBili, Vid};
 use crate::error::{Kind, Result};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DISTINGUISH_URLS_URL: &str =
@@ -137,6 +137,11 @@ pub fn summarize_goods_item(item: &Value, index: usize) -> Value {
         "priceRange": detail.get("price"),
         "attrs": detail.get("attrs"),
         "images": detail.get("images"),
+        "cover": detail.get("cover"),
+        "detailImages": detail.get("detailImages"),
+        "banner": detail.get("banner"),
+        "venueImage": detail.get("venueImage"),
+        "guestImages": detail.get("guestImages"),
         "description": detail.get("description"),
         "summary": detail.get("summary"),
         "promotions": detail.get("promotions"),
@@ -655,12 +660,7 @@ pub fn parse_ticket_public_detail(response: &Value, fallback_item_id: &str) -> O
         .get("id")
         .map(detail_string)
         .unwrap_or_else(|| fallback_item_id.to_string());
-    let images = data
-        .get("cover")
-        .and_then(Value::as_str)
-        .and_then(absolute_image_url)
-        .into_iter()
-        .collect::<Vec<_>>();
+    let assets = extract_ticket_image_assets(data);
     let summary = [
         data.get("name").map(detail_string).unwrap_or_default(),
         city.clone(),
@@ -680,7 +680,13 @@ pub fn parse_ticket_public_detail(response: &Value, fallback_item_id: &str) -> O
         "kind": "ticket", "itemsId": item_id, "name": data.get("name"),
         "city": city, "venue": place, "address": address, "dates": dates, "price": price,
         "merchant": data.get("merchant").and_then(|value| value.get("company")).cloned().unwrap_or(Value::Null),
-        "images": images, "url": format!("https://show.bilibili.com/platform/detail.html?id={item_id}"),
+        "cover": assets.cover,
+        "banner": assets.banner,
+        "venueImage": assets.venue_image,
+        "detailImages": assets.detail_images,
+        "guestImages": assets.guest_images,
+        "images": assets.all_images,
+        "url": format!("https://show.bilibili.com/platform/detail.html?id={item_id}"),
         "summary": summary, "description": strip_html(data.get("description").and_then(Value::as_str).unwrap_or("")),
     }))
 }
@@ -732,6 +738,183 @@ fn format_timestamp_range(start: Option<&Value>, end: Option<&Value>) -> String 
 
 /// 去除票务简介中的 HTML 标签并限制输出长度。
 /// 输入：原始 HTML 文本。返回：纯文本简介。
+struct TicketImageAssets {
+    cover: Option<String>,
+    banner: Option<String>,
+    venue_image: Option<String>,
+    detail_images: Vec<String>,
+    guest_images: Vec<String>,
+    all_images: Vec<String>,
+}
+
+fn push_unique_image(target: &mut Vec<String>, seen: &mut BTreeSet<String>, raw: &str) {
+    let Some(url) = absolute_image_url(raw.trim()) else {
+        return;
+    };
+    if seen.insert(url.clone()) {
+        target.push(url);
+    }
+}
+
+/// 从 HTML 片段中按出现顺序提取 `<img src="...">` 的图片地址并补全协议头。
+pub fn extract_html_image_urls(raw: &str) -> Vec<String> {
+    let Ok(regex) = regex::Regex::new(r#"(?is)<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut urls = Vec::new();
+    for captures in regex.captures_iter(raw) {
+        let src = captures
+            .get(1)
+            .or_else(|| captures.get(2))
+            .or_else(|| captures.get(3))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        push_unique_image(&mut urls, &mut seen, src);
+    }
+    urls
+}
+
+/// 提取票务 `getV2` 响应 `data` 中的全部图片素材（封面、头图、详情长图、场馆图、嘉宾图、票面图）。
+fn extract_ticket_image_assets(data: &serde_json::Map<String, Value>) -> TicketImageAssets {
+    let mut all_seen = BTreeSet::new();
+    let mut all_images = Vec::new();
+
+    let cover = data
+        .get("cover")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(absolute_image_url);
+    if let Some(ref url) = cover {
+        push_unique_image(&mut all_images, &mut all_seen, url);
+    }
+
+    let banner = data
+        .get("banner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(absolute_image_url);
+    if let Some(ref url) = banner {
+        push_unique_image(&mut all_images, &mut all_seen, url);
+    }
+
+    if let Some(perf_raw) = data.get("performance_image").and_then(Value::as_str)
+        && let Ok(perf_val) = serde_json::from_str::<Value>(perf_raw)
+        && let Some(obj) = perf_val.as_object()
+    {
+        for value in obj.values() {
+            if let Some(url) = value.get("url").and_then(Value::as_str) {
+                push_unique_image(&mut all_images, &mut all_seen, url);
+            }
+        }
+    }
+
+    let mut detail_seen = BTreeSet::new();
+    let mut detail_images = Vec::new();
+    if let Some(list) = data
+        .get("performance_desc")
+        .and_then(|v| v.get("list"))
+        .and_then(Value::as_array)
+    {
+        for module in list {
+            if let Some(html) = module.get("details").and_then(Value::as_str) {
+                for url in extract_html_image_urls(html) {
+                    push_unique_image(&mut detail_images, &mut detail_seen, &url);
+                    push_unique_image(&mut all_images, &mut all_seen, &url);
+                }
+            }
+        }
+    }
+    if let Some(desc_html) = data.get("description").and_then(Value::as_str) {
+        for url in extract_html_image_urls(desc_html) {
+            push_unique_image(&mut detail_images, &mut detail_seen, &url);
+            push_unique_image(&mut all_images, &mut all_seen, &url);
+        }
+    }
+
+    let venue_image = data
+        .get("place_info")
+        .and_then(|v| v.get("base_pic"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(absolute_image_url);
+    if let Some(ref url) = venue_image {
+        push_unique_image(&mut all_images, &mut all_seen, url);
+    }
+
+    let mut guest_seen = BTreeSet::new();
+    let mut guest_images = Vec::new();
+    if let Some(guests) = data.get("guests").and_then(Value::as_array) {
+        for guest in guests {
+            if let Some(url) = guest.get("guest_img").and_then(Value::as_str) {
+                push_unique_image(&mut guest_images, &mut guest_seen, url);
+                push_unique_image(&mut all_images, &mut all_seen, url);
+            }
+        }
+    }
+
+    if let Some(screens) = data.get("screen_list").and_then(Value::as_array) {
+        for screen in screens {
+            if let Some(tickets) = screen.get("ticket_list").and_then(Value::as_array) {
+                for ticket in tickets {
+                    if let Some(url) = ticket.get("pattern_image_url").and_then(Value::as_str) {
+                        push_unique_image(&mut all_images, &mut all_seen, url);
+                    }
+                }
+            }
+        }
+    }
+
+    TicketImageAssets {
+        cover,
+        banner,
+        venue_image,
+        detail_images,
+        guest_images,
+        all_images,
+    }
+}
+
+/// 从用户输入中解析票务项目 ID，接受 `show.bilibili.com` 链接或纯数字 ID。
+pub fn parse_ticket_project_id(input: &str) -> Result<String> {
+    let (item_id, is_ticket) = parse_public_detail_query(input)?;
+    let is_numeric = input.trim().bytes().all(|byte| byte.is_ascii_digit());
+    if !is_ticket && !is_numeric {
+        return Err(Kind::Custom(
+            "票务链接必须来自 show.bilibili.com 或为纯数字项目 ID".to_string(),
+        ));
+    }
+    Ok(item_id)
+}
+
+/// 无需登录直接请求票务 `getV2` 公开详情接口。
+///
+/// 输入：HTTP 客户端、票务链接或纯数字项目 ID。
+/// 返回：标准化的票务详情对象（包含封面、头图、详情长图、场馆图与嘉宾图）。
+pub async fn fetch_ticket_public_detail(
+    client: &reqwest::Client,
+    query: &str,
+) -> Result<Value> {
+    let item_id = parse_ticket_project_id(query)?;
+    let referer = format!("https://show.bilibili.com/platform/detail.html?id={item_id}");
+    let response = client
+        .get(TICKET_PUBLIC_INFO_URL)
+        .query(&[
+            ("version", "134"),
+            ("id", item_id.as_str()),
+            ("project_id", item_id.as_str()),
+            ("requestSource", "pc-new"),
+        ])
+        .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+        .header("Referer", referer)
+        .header("Accept", "application/json,text/plain,*/*")
+        .send()
+        .await?;
+    let payload: Value = response.json().await?;
+    parse_ticket_public_detail(&payload, &item_id)
+        .ok_or_else(|| Kind::Custom("票务详情接口未返回有效项目".to_string()))
+}
+
 fn strip_html(raw: &str) -> String {
     regex::Regex::new(r"<[^>]+>")
         .map(|regex| regex.replace_all(raw, " ").to_string())
@@ -998,7 +1181,12 @@ impl BiliBili {
         let payload = self
             .public_json_get(
                 TICKET_PUBLIC_INFO_URL,
-                &[("id", item_id)],
+                &[
+                    ("version", "134"),
+                    ("id", item_id),
+                    ("project_id", item_id),
+                    ("requestSource", "pc-new"),
+                ],
                 &format!("https://show.bilibili.com/platform/detail.html?id={item_id}"),
             )
             .await?;
@@ -1261,6 +1449,15 @@ mod tests {
 
     #[test]
     fn public_ticket_detail_contains_event_information() {
+        let host = "example.com";
+        let cover_url = format!("//{host}/cover.jpg");
+        let banner_url = format!("https://{host}/banner.png");
+        let perf_banner_url = format!("//{host}/banner.png");
+        let perf_first_url = format!("//{host}/first.png");
+        let detail1_url = format!("//{host}/detail1.png");
+        let detail2_url = format!("https://{host}/detail2.jpg");
+        let venue_url = format!("//{host}/venue.jpeg");
+        let guest_url = format!("//{host}/guest1.jpeg");
         let detail = parse_ticket_public_detail(&json!({
             "success": true,
             "data": {
@@ -1270,7 +1467,29 @@ mod tests {
                 "end_time": 1760086400,
                 "price_low": 9900,
                 "price_high": 29900,
-                "cover": "//example.com/cover.jpg",
+                "cover": cover_url,
+                "banner": banner_url,
+                "performance_image": json!({
+                    "banner": {"url": perf_banner_url},
+                    "first": {"url": perf_first_url}
+                }).to_string(),
+                "performance_desc": {
+                    "list": [
+                        {
+                            "module": "activity_content",
+                            "details": format!("<p><img src=\"{detail1_url}\"><img src='{detail2_url}'><img src=\"{detail1_url}\"></p>")
+                        },
+                        {
+                            "module": "base_info",
+                            "details": [{"title": "活动日期", "content": "2027-01-01"}]
+                        }
+                    ]
+                },
+                "place_info": {"base_pic": venue_url},
+                "guests": [
+                    {"name": "嘉宾A", "guest_img": guest_url},
+                    {"name": "嘉宾B", "guest_img": guest_url}
+                ],
                 "venue_info": {"city_name": "上海", "name": "示例剧院", "address_detail": "示例路 1 号"},
                 "merchant": {"company": "示例主办方"}
             }
@@ -1279,6 +1498,21 @@ mod tests {
         assert_eq!(detail["city"], json!("上海"));
         assert_eq!(detail["venue"], json!("示例剧院"));
         assert_eq!(detail["price"], json!("99-299元"));
+        assert_eq!(detail["cover"], json!(format!("https://{host}/cover.jpg")));
+        assert_eq!(detail["banner"], json!(format!("https://{host}/banner.png")));
+        assert_eq!(detail["venueImage"], json!(format!("https://{host}/venue.jpeg")));
+        assert_eq!(
+            detail["detailImages"],
+            json!([
+                format!("https://{host}/detail1.png"),
+                format!("https://{host}/detail2.jpg")
+            ])
+        );
+        assert_eq!(
+            detail["guestImages"],
+            json!([format!("https://{host}/guest1.jpeg")])
+        );
+        assert_eq!(detail["images"].as_array().unwrap().len(), 7);
     }
 
     #[test]
